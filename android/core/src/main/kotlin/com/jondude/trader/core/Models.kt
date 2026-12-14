@@ -289,5 +289,27 @@ data class PaperSession(
     val executed: List<PaperTrade> = emptyList(),
 )
 
+/** One line of the scorecard: a value now, and its return since the race start (a fraction). */
+@Serializable
+data class PaperScorecardLine(
+    val value: Double = 0.0,
+    @SerialName("return_pct") val returnPct: Double = 0.0,
+)
+
+/**
+ * `GET /api/v1/paper/scorecard`: the Playbook v3 race — Hermes's account
+ * against the signals-only shadow and SPY buy-and-hold, all started from
+ * the same value on the same day, scored over 60 trading days.
+ */
+@Serializable
+data class PaperScorecard(
+    @SerialName("race_start_date") val raceStartDate: String? = null,
+    @SerialName("trading_days") val tradingDays: Int = 0,
+    @SerialName("window_days") val windowDays: Int = 60,
+    val real: PaperScorecardLine = PaperScorecardLine(),
+    val shadow: PaperScorecardLine = PaperScorecardLine(),
+    @SerialName("spy_hold") val spyHold: PaperScorecardLine = PaperScorecardLine(),
+)
+
 @Serializable
 internal data class ApiError(val error: String)

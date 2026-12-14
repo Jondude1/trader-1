@@ -2,7 +2,9 @@ package com.jondude.trader
 
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
@@ -12,6 +14,8 @@ import com.jondude.trader.core.Health
 import com.jondude.trader.core.LogSummary
 import com.jondude.trader.core.PaperLastSession
 import com.jondude.trader.core.PaperPosition
+import com.jondude.trader.core.PaperScorecard
+import com.jondude.trader.core.PaperScorecardLine
 import com.jondude.trader.core.PaperSnapshot
 import com.jondude.trader.core.PaperTrade
 import com.jondude.trader.core.ParamInfo
@@ -119,6 +123,36 @@ class ScreensTest {
         }
         compose.onNodeWithText("+ $100").performClick()
         assertEquals(100, deposited)
+    }
+
+    @Test
+    @Config(qualifiers = "w411dp-h1800dp-xxhdpi")
+    fun paperScorecard() {
+        val card = PaperScorecard(
+            raceStartDate = "2026-12-14",
+            tradingDays = 3,
+            windowDays = 60,
+            real = PaperScorecardLine(155.04, 0.0336),
+            shadow = PaperScorecardLine(150.10, 0.0007),
+            spyHold = PaperScorecardLine(148.00, -0.0133),
+        )
+        show {
+            PaperContent(
+                PaperState(snapshot = paperSnapshot, trades = paperTrades, scorecard = card, loaded = true),
+                onRefresh = {},
+                onDeposit = {},
+                onActNow = {},
+            )
+        }
+        compose.onNodeWithText("Scorecard").assertExists()
+        compose.onNodeWithText("Day 3 of 60 — three lines, one starting line.").assertExists()
+        // "Hermes" also titles the Hermes panel above, so it matches twice.
+        compose.onAllNodesWithText("Hermes").assertCountEquals(2)
+        compose.onNodeWithText("Signals only").assertExists()
+        compose.onNodeWithText("SPY buy & hold").assertExists()
+        compose.onNodeWithText("$150.10").assertExists()
+        compose.onNodeWithText("$148.00").assertExists()
+        compose.onRoot().captureRoboImage("screenshots/11-paper-scorecard.png")
     }
 
     @Test fun paperEmpty() {

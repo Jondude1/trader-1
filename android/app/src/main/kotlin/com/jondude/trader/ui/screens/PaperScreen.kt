@@ -31,6 +31,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import com.jondude.trader.core.Format
 import com.jondude.trader.core.PaperPosition
+import com.jondude.trader.core.PaperScorecard
+import com.jondude.trader.core.PaperScorecardLine
 import com.jondude.trader.core.PaperSnapshot
 import com.jondude.trader.core.PaperTrade
 import com.jondude.trader.ui.PaperState
@@ -72,6 +74,9 @@ fun PaperContent(
                 }
             }
             item { HermesPanel(state, snap, onActNow) }
+            state.scorecard?.let { card ->
+                item { ScorecardPanel(card) }
+            }
             item { SectionTitle("Positions") }
             if (snap.positions.isEmpty()) {
                 item { Muted("No positions yet.") }
@@ -230,6 +235,46 @@ private fun HermesPanel(state: PaperState, snap: PaperSnapshot, onActNow: () -> 
                 TradeRow(trade, divider = false)
             }
         }
+    }
+}
+
+/**
+ * The v3 race in one card: Hermes's judgment against the same system with
+ * no Hermes in it, and both against simply holding SPY — three lines that
+ * started from the same value on the same day.
+ */
+@Composable
+private fun ScorecardPanel(card: PaperScorecard) {
+    VSpace(20)
+    Panel {
+        Text("Scorecard", style = MaterialTheme.typography.titleMedium)
+        VSpace(6)
+        Muted("Day ${card.tradingDays} of ${card.windowDays} — three lines, one starting line.")
+        VSpace(10)
+        ScorecardRow("Hermes", card.real)
+        ScorecardRow("Signals only", card.shadow)
+        ScorecardRow("SPY buy & hold", card.spyHold)
+    }
+}
+
+@Composable
+private fun ScorecardRow(label: String, line: PaperScorecardLine) {
+    Row(
+        Modifier.fillMaxWidth().padding(vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(label, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium, color = Palette.Text)
+        Text(
+            Format.moneyExact(line.value),
+            style = Figures.merge(MaterialTheme.typography.bodyMedium),
+            color = Palette.Text,
+        )
+        Spacer(Modifier.width(10.dp))
+        Text(
+            Format.signedPct(line.returnPct),
+            style = Figures.merge(MaterialTheme.typography.bodyMedium),
+            color = if (line.returnPct >= 0) Palette.Sage else Palette.Coral,
+        )
     }
 }
 

@@ -289,7 +289,8 @@ def test_api_act_buys_and_trades_list(tmp_path: Path) -> None:
     (trade,) = out["session"]["executed"]
     # Playbook v2 sizes in code: Hermes's $50 is only a cap, and the
     # 25%-of-account position cap binds at $25 of the $100 account.
-    assert trade["ticker"] == "SPY" and trade["shares"] == 0.05 and trade["price"] == 500.0
+    # Playbook v3 fills pay 5bp of slippage: the fill is at 500.25, not 500.
+    assert trade["ticker"] == "SPY" and trade["shares"] == 0.05 and trade["price"] == 500.25
     assert trade["amount"] == 25.0
     assert out["snapshot"]["cash"] == 75.0
     assert out["snapshot"]["positions"][0]["ticker"] == "SPY"

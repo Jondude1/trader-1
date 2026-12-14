@@ -102,6 +102,9 @@ class NexusClient(
         return decode(res, PaperActResponse.serializer())
     }
 
+    /** The Playbook v3 race scorecard: Hermes vs the signals alone vs holding SPY. */
+    fun paperScorecard(): PaperScorecard = get("/api/v1/paper/scorecard", PaperScorecard.serializer())
+
     private fun <T> get(path: String, serializer: kotlinx.serialization.KSerializer<T>): T =
         decode(call { http.get(baseUrl + path, headers()) }, serializer)
 

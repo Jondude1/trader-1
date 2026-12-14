@@ -176,6 +176,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     paper_sub = p.add_subparsers(dest="paper_command", required=True)
     paper_sub.add_parser("status", help="print the account snapshot at live prices")
+    paper_sub.add_parser(
+        "scorecard",
+        help="print the Playbook v3 race: real vs signals-only shadow vs SPY buy-and-hold",
+    )
     paper_sub.add_parser("session", help="run one Playbook v2 session now")
     paper_sub.add_parser(
         "flatten",
@@ -481,6 +485,13 @@ def cmd_paper(args: argparse.Namespace) -> int:
         nxt = next_session_after(now_et()).isoformat(timespec="seconds")
         snapshot = account.snapshot(get_quotes(_paper_tickers(account)), next_session_at=nxt)
         print(json.dumps(snapshot, indent=2))
+        return 0
+    if args.paper_command == "scorecard":
+        tickers = list(dict.fromkeys([*_paper_tickers(account), *account.shadow().held_tickers()]))
+        quotes = get_quotes(tickers)
+        before = account.snapshot(quotes)
+        account.ensure_race(float(before["total_value"]), quotes.get("SPY"), now_et())
+        print(json.dumps(account.scorecard(quotes), indent=2))
         return 0
     if args.paper_command == "session":
         from trader.hermes import HermesClient
