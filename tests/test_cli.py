@@ -151,3 +151,28 @@ def test_module_entry_point() -> None:
         [sys.executable, "-m", "trader", "--version"], capture_output=True, text=True, check=True
     )
     assert out.stdout.strip().startswith("trader ")
+
+
+def test_export_writes_app_bundle(workdir: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    # Lock splits with an ordinary run first, as a person would.
+    run(capsys, "backtest", *BASE, "--no-log")
+    (workdir / "research" / "dashboard.json").write_text(
+        json.dumps(
+            {"runs": [{"title": "Trend", "tickers": ["SPY", "TLT"], "params": {"lookback": 50}}]}
+        )
+    )
+    code, out, _ = run(capsys, "export", "--source", "csv", "--out", "results/latest.json")
+    assert code == 0 and "gate check passed" in out
+    bundle = json.loads((workdir / "results" / "latest.json").read_text())
+    assert bundle["runs"][0]["title"] == "Trend" and bundle["source"] == "csv"
+    assert not (workdir / "research" / "log.jsonl").exists()
+
+
+def test_export_and_serve_need_split_dates_and_dashboard(
+    workdir: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, _, err = run(capsys, "export", "--source", "csv", "--dashboard", "missing.json")
+    assert code == 2 and "could not read" in err
+    (workdir / "dash.json").write_text('{"runs": []}')
+    code, _, err = run(capsys, "export", "--source", "csv", "--dashboard", "dash.json")
+    assert code == 2 and "no split dates" in err

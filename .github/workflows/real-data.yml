@@ -2,6 +2,8 @@ name: Real-data backtest
 
 # Downloads real daily prices and runs the gate check and the example strategy.
 # It never touches the locked test period and never writes to the research log.
+# On main it also publishes results/latest.json to the `results` branch, which
+# the Android app reads.
 on:
   schedule:
     - cron: "30 22 * * 1-5" # after the US close, weekdays
@@ -10,6 +12,10 @@ on:
 
 permissions:
   contents: read
+
+concurrency:
+  group: real-data-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   backtest:
@@ -52,8 +58,46 @@ jobs:
               --grid lookback=100,150,200,250 --no-log --out runs/wf
             echo '```'
           } | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Results file for the app
+        id: export
+        run: |
+          trader export --source ${{ steps.fetch.outputs.source }} --out results/latest.json \
+            || echo "gate=failed" >> "$GITHUB_OUTPUT"
+          python -c "import json; json.load(open('results/latest.json'))"
       - uses: actions/upload-artifact@v4
         with:
           name: backtest-results
-          path: runs/
+          path: |
+            runs/
+            results/
           retention-days: 30
+      - name: Fail if the gate check failed
+        if: steps.export.outputs.gate == 'failed'
+        run: |
+          echo "::error::The stage 0 gate check failed; see results/latest.json"
+          exit 1
+
+  publish:
+    # Only scheduled or manual runs on main publish; pull requests just check.
+    needs: backtest
+    if: >-
+      always() && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
+      needs.backtest.result != 'cancelled' && needs.backtest.result != 'skipped'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    concurrency:
+      group: publish-results
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - uses: actions/download-artifact@v4
+        with:
+          name: backtest-results
+          path: artifact
+      - name: Publish to the results branch
+        run: .github/scripts/publish-results.sh artifact/results/latest.json

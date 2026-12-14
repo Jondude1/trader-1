@@ -68,6 +68,8 @@ example of the output, not evidence of an edge.
 | `trader selfcheck --tickers SPY` | Check the engine reproduces buy-and-hold exactly on this data, and that no built-in strategy peeks at the future. |
 | `trader log` | Every run so far, how many distinct variants you've tried, and how often the test period was used. |
 | `trader strategies` | List the built-in strategies. |
+| `trader export --out results/latest.json` | Run the published examples in `research/dashboard.json` and write the results file the phone app reads. Not logged. |
+| `trader serve [--host 127.0.0.1] [--port 8770]` | Serve backtests to the phone app (JSON API). App runs are logged like any other. |
 
 Useful options on `backtest` and `walkforward`:
 
@@ -80,6 +82,55 @@ Useful options on `backtest` and `walkforward`:
 - `--source csv --data-dir mydata` reads `mydata/<TICKER>.csv` (any CSV with date, open,
   high, low, close, volume columns, e.g. a broker export).
 - `--no-log` skips the research log. Use it only for runs that aren't a new idea, like CI.
+
+## The phone app
+
+`android/` holds **Trader-1**, an Android app for reading results and starting new runs. It
+never moves money: there's no deposit, broker or live-trading code in it, and the starting
+amount on its form only sizes the simulation.
+
+- **Results**: every weekday evening the Real-data workflow runs `trader export` on fresh
+  prices and publishes `latest.json` (plus 60 days of history) to the `results` branch. The
+  app reads it from GitHub with no account and keeps a copy for offline use.
+- **New run**: the app asks `trader serve` on your own machine to run a backtest or
+  walk-forward on the research, training or validation period. The test period is never
+  offered. Each app run goes into the research log (marked `via: app`), so it counts toward
+  the deflated Sharpe like any terminal run.
+- **Updates**: each push to `main` that touches `android/` builds a signed APK and publishes it
+  as the newest GitHub Release. The app checks on its own and installs it in two taps. The
+  signing key in `android/keystore/` must never change, or phones refuse the update.
+
+Running the service on a home machine reached over Tailscale:
+
+```bash
+export TRADER_API_TOKEN=pick-a-long-random-string   # optional password for the app
+trader serve --host 0.0.0.0                          # bind wider only behind Tailscale
+```
+
+In the app, open Settings, enter the machine's Tailscale name or address (port 8770 is
+added) and the token, then tap Test connection. A systemd unit keeps it running:
+
+```ini
+# ~/.config/systemd/user/trader.service
+[Unit]
+Description=trader-1 backtest service
+[Service]
+WorkingDirectory=%h/trader-1
+Environment=TRADER_API_TOKEN=pick-a-long-random-string
+ExecStart=%h/trader-1/.venv/bin/trader serve --host 0.0.0.0
+Restart=on-failure
+[Install]
+WantedBy=default.target
+```
+
+`systemctl --user enable --now trader`, then commit `research/log.jsonl` from that machine now
+and then so the log on GitHub stays complete.
+
+The app's own checks: `cd android && ./gradlew :core:test :app:recordRoborazziDebug
+:app:lintDebug`. `tests/test_app_contract.py` keeps the results file and the app's sample
+copy in `android/fixtures/` the same shape; `python -m tests.test_app_contract` refreshes it.
+A broker's practice (paper) account is the planned next connection, behind the
+`PracticeAccount` interface in `android/core`, and only after a strategy passes stage 1.
 
 ## Data
 
@@ -151,7 +202,8 @@ push.*
 - GitHub Actions runs lint, formatting, type checks and the tests (with a 90% coverage floor)
   on every push and pull request, on Python 3.11 to 3.13 plus the oldest supported pandas.
 - A second workflow downloads real prices every weekday evening, runs `selfcheck`, the example
-  strategy and a walk-forward, and posts the scorecards on the run's summary page.
+  strategy and a walk-forward, posts the scorecards on the run's summary page, and publishes
+  the results file the phone app reads.
 
 ## Next: stage 1
 
