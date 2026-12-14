@@ -10,6 +10,10 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.github.takahirom.roborazzi.captureRoboImage
 import com.jondude.trader.core.Health
 import com.jondude.trader.core.LogSummary
+import com.jondude.trader.core.PaperLastSession
+import com.jondude.trader.core.PaperPosition
+import com.jondude.trader.core.PaperSnapshot
+import com.jondude.trader.core.PaperTrade
 import com.jondude.trader.core.ParamInfo
 import com.jondude.trader.core.ResultsBundle
 import com.jondude.trader.core.RunForm
@@ -21,8 +25,10 @@ import com.jondude.trader.store.ResultsState
 import com.jondude.trader.ui.ConnectionTest
 import com.jondude.trader.ui.LiveLogState
 import com.jondude.trader.ui.NewRunState
+import com.jondude.trader.ui.PaperState
 import com.jondude.trader.ui.screens.LogContent
 import com.jondude.trader.ui.screens.NewRunContent
+import com.jondude.trader.ui.screens.PaperContent
 import com.jondude.trader.ui.screens.ResultsContent
 import com.jondude.trader.ui.screens.RunDetailContent
 import com.jondude.trader.ui.screens.SettingsContent
@@ -52,6 +58,81 @@ class ScreensTest {
 
     private fun show(content: @Composable () -> Unit) {
         compose.setContent { TraderTheme { Surface(color = Palette.Ink) { content() } } }
+    }
+
+    private val paperSnapshot = PaperSnapshot(
+        cash = 32.50,
+        depositsTotal = 150.0,
+        positions = listOf(
+            PaperPosition(
+                ticker = "SPY",
+                shares = 0.6446,
+                avgCost = 182.34,
+                price = 190.10,
+                value = 122.54,
+                pnl = 5.04,
+                pnlPct = 0.0429,
+            ),
+        ),
+        positionsValue = 122.54,
+        totalValue = 155.04,
+        totalPnl = 5.04,
+        updatedAt = "2026-12-14T13:45:00Z",
+        nextSessionAt = "2026-12-14T15:30:00Z",
+        lastSession = PaperLastSession("2026-12-14T13:30:00Z", "Bought a first slice of SPY.", 1),
+        watchlist = listOf("SPY", "QQQ", "TLT"),
+    )
+
+    private val paperTrades = listOf(
+        PaperTrade("t1", "2026-12-14T13:30:05Z", "BUY", "SPY", 0.6446, 182.34, 117.50, "Trend is up and cash was idle."),
+    )
+
+    @Test
+    @Config(qualifiers = "w411dp-h1800dp-xxhdpi")
+    fun paper() {
+        show {
+            PaperContent(
+                PaperState(snapshot = paperSnapshot, trades = paperTrades, loaded = true),
+                onRefresh = {},
+                onDeposit = {},
+                onActNow = {},
+            )
+        }
+        compose.onNodeWithText("Paper account — fake money").assertExists()
+        compose.onNodeWithText("$155.04").assertExists()
+        compose.onNodeWithText("+ $50").assertExists()
+        compose.onNodeWithText("Ask Hermes to trade now").assertExists()
+        compose.onNodeWithText("0.6446 shares · avg $182.34 → $190.10").assertExists()
+        compose.onNodeWithText("Trend is up and cash was idle.").assertExists()
+        compose.onRoot().captureRoboImage("screenshots/09-paper.png")
+    }
+
+    @Test fun paperDepositTaps() {
+        var deposited: Int? = null
+        show {
+            PaperContent(
+                PaperState(snapshot = paperSnapshot, trades = paperTrades, loaded = true),
+                onRefresh = {},
+                onDeposit = { deposited = it },
+                onActNow = {},
+            )
+        }
+        compose.onNodeWithText("+ $100").performClick()
+        assertEquals(100, deposited)
+    }
+
+    @Test fun paperEmpty() {
+        show {
+            PaperContent(
+                PaperState(snapshot = PaperSnapshot(updatedAt = "2026-12-14T13:45:00Z"), loaded = true),
+                onRefresh = {},
+                onDeposit = {},
+                onActNow = {},
+            )
+        }
+        compose.onNodeWithText("No positions yet.").assertExists()
+        compose.onNodeWithText("Add $50 to give Hermes something to work with.").assertExists()
+        compose.onRoot().captureRoboImage("screenshots/10-paper-empty.png")
     }
 
     @Test fun results() {

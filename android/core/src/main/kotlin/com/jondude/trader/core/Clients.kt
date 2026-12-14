@@ -82,6 +82,26 @@ class NexusClient(
         return decode(res, Run.serializer())
     }
 
+    /** The paper account as Nexus last priced it. */
+    fun paper(): PaperSnapshot = get("/api/v1/paper", PaperSnapshot.serializer())
+
+    /** The paper trade log, newest first. */
+    fun paperTrades(limit: Int = 50): List<PaperTrade> =
+        get("/api/v1/paper/trades?limit=$limit", PaperTrades.serializer()).trades
+
+    /** Adds fake money — [amount] is 50 or 100, the only two taps the app offers. */
+    fun paperDeposit(amount: Int): PaperSnapshot {
+        val body = json.encodeToString(PaperDepositRequest.serializer(), PaperDepositRequest(amount))
+        val res = call { http.post(baseUrl + "/api/v1/paper/deposit", body, headers()) }
+        return decode(res, PaperSnapshot.serializer())
+    }
+
+    /** Asks Hermes for a trading session now. Thinking takes a while, so this waits up to five. */
+    fun paperAct(): PaperActResponse {
+        val res = call { http.post(baseUrl + "/api/v1/paper/act", "{}", headers(), readTimeoutMs = 300_000) }
+        return decode(res, PaperActResponse.serializer())
+    }
+
     private fun <T> get(path: String, serializer: kotlinx.serialization.KSerializer<T>): T =
         decode(call { http.get(baseUrl + path, headers()) }, serializer)
 
