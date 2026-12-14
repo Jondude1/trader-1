@@ -1,6 +1,7 @@
 package com.jondude.trader.ui.screens
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -30,11 +31,16 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import com.jondude.trader.core.Format
+import com.jondude.trader.core.PaperLabBook
+import com.jondude.trader.core.PaperLabPosition
 import com.jondude.trader.core.PaperPosition
 import com.jondude.trader.core.PaperScorecard
 import com.jondude.trader.core.PaperScorecardLine
+import com.jondude.trader.core.PaperScorecardVariant
 import com.jondude.trader.core.PaperSnapshot
 import com.jondude.trader.core.PaperTrade
+import com.jondude.trader.core.labBookTitle
+import com.jondude.trader.ui.LabBookState
 import com.jondude.trader.ui.PaperState
 import com.jondude.trader.ui.components.ErrorNote
 import com.jondude.trader.ui.components.Muted
@@ -56,6 +62,7 @@ fun PaperContent(
     onRefresh: () -> Unit,
     onDeposit: (Int) -> Unit,
     onActNow: () -> Unit,
+    onOpenLab: (String) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     PullToRefreshBox(isRefreshing = state.loading, onRefresh = onRefresh, modifier = modifier.fillMaxSize()) {
@@ -75,7 +82,7 @@ fun PaperContent(
             }
             item { HermesPanel(state, snap, onActNow) }
             state.scorecard?.let { card ->
-                item { ScorecardPanel(card) }
+                item { ScorecardPanel(card, onOpenLab) }
             }
             item { SectionTitle("Positions") }
             if (snap.positions.isEmpty()) {
@@ -241,10 +248,12 @@ private fun HermesPanel(state: PaperState, snap: PaperSnapshot, onActNow: () -> 
 /**
  * The v3 race in one card: Hermes's judgment against the same system with
  * no Hermes in it, and both against simply holding SPY — three lines that
- * started from the same value on the same day.
+ * started from the same value on the same day. Under them, the lab books
+ * (Playbook v7): every variant the server reports, the crypto book
+ * included, each a tap away from its own positions and trades.
  */
 @Composable
-private fun ScorecardPanel(card: PaperScorecard) {
+private fun ScorecardPanel(card: PaperScorecard, onOpenLab: (String) -> Unit) {
     VSpace(20)
     Panel {
         Text("Scorecard", style = MaterialTheme.typography.titleMedium)
@@ -254,6 +263,46 @@ private fun ScorecardPanel(card: PaperScorecard) {
         ScorecardRow("Hermes", card.real)
         ScorecardRow("Signals only", card.shadow)
         ScorecardRow("SPY buy & hold", card.spyHold)
+        if (card.variants.isNotEmpty()) {
+            VSpace(12)
+            HorizontalDivider(color = Palette.Rule.copy(alpha = 0.5f))
+            VSpace(10)
+            Muted("Lab books — tap one to see its positions and trades.")
+            VSpace(4)
+            card.variants.forEach { variant -> LabRow(variant, onOpenLab) }
+        }
+    }
+}
+
+/** One lab book's scorecard line: its value, its return on its own base, its trade count. */
+@Composable
+private fun LabRow(variant: PaperScorecardVariant, onOpenLab: (String) -> Unit) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clickable { onOpenLab(variant.name) }
+            .padding(vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(
+                labBookTitle(variant.name),
+                style = MaterialTheme.typography.bodyMedium,
+                color = Palette.Text,
+            )
+            Muted("${variant.trades} trade${if (variant.trades == 1) "" else "s"}")
+        }
+        Text(
+            Format.moneyExact(variant.value),
+            style = Figures.merge(MaterialTheme.typography.bodyMedium),
+            color = Palette.Text,
+        )
+        Spacer(Modifier.width(10.dp))
+        Text(
+            Format.signedPct(variant.returnPct),
+            style = Figures.merge(MaterialTheme.typography.bodyMedium),
+            color = if (variant.returnPct >= 0) Palette.Sage else Palette.Coral,
+        )
     }
 }
 
@@ -344,4 +393,131 @@ private fun TradeChip(action: String) {
     ) {
         Text(action.uppercase(), style = MaterialTheme.typography.labelMedium, color = color)
     }
+}
+
+/**
+ * One lab book opened up (Playbook v7): what it's worth against its own
+ * base, the positions it holds with the stop each is judged against, and
+ * its own trade log with the system's reasons — the crypto book's Bitcoin
+ * included. Refetched every time the view opens.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun LabBookContent(
+    state: LabBookState,
+    onRefresh: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    PullToRefreshBox(isRefreshing = state.loading, onRefresh = onRefresh, modifier = modifier.fillMaxSize()) {
+        val book = state.book
+        if (book == null) {
+            LabEmpty(state, onRefresh)
+            return@PullToRefreshBox
+        }
+        LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp, 4.dp, 16.dp, 32.dp)) {
+            item { LabPanel(book) }
+            state.error?.let {
+                item {
+                    VSpace(10)
+                    ErrorNote(it)
+                }
+            }
+            item { SectionTitle("Positions") }
+            if (book.positions.isEmpty()) {
+                item { Muted("No positions right now.") }
+            } else {
+                items(book.positions, key = { it.ticker }) { LabPositionRow(it) }
+            }
+            item { SectionTitle("Trades") }
+            if (book.trades.isEmpty()) {
+                item { Muted("This book hasn't traded yet.") }
+            } else {
+                items(book.trades, key = { it.id.ifBlank { it.at + it.ticker + it.action } }) { TradeRow(it) }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LabEmpty(state: LabBookState, onRefresh: () -> Unit) {
+    val error = state.error
+    val title = state.name?.let { labBookTitle(it) } ?: "Lab book"
+    Column(
+        Modifier.fillMaxSize().padding(24.dp),
+        verticalArrangement = Arrangement.Center,
+    ) {
+        when {
+            state.loading || error == null -> {
+                CircularProgressIndicator(color = Palette.Brass, modifier = Modifier.size(28.dp))
+                VSpace(16)
+                Muted("Asking Nexus about the $title book.")
+            }
+            else -> {
+                Text("Nexus didn't answer", style = MaterialTheme.typography.headlineSmall)
+                VSpace(10)
+                ErrorNote(error)
+                VSpace(20)
+                Button(onClick = onRefresh) { Text("Try again") }
+            }
+        }
+    }
+}
+
+/** The book in one block: its value, and the base that value is judged against. */
+@Composable
+private fun LabPanel(book: PaperLabBook) {
+    Panel(Modifier.padding(top = 8.dp)) {
+        Muted("${labBookTitle(book.name)} — lab book, fake money")
+        VSpace(6)
+        Text(
+            Format.moneyExact(book.value),
+            style = Figures.merge(MaterialTheme.typography.headlineMedium),
+            color = Palette.Brass,
+        )
+        VSpace(14)
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Stat("Cash", Format.moneyExact(book.cash), Palette.Text)
+            Stat("Started from", Format.moneyExact(book.base), Palette.Text)
+            Stat(
+                "Return",
+                Format.signedPct(book.returnPct),
+                if (book.returnPct >= 0) Palette.Sage else Palette.Coral,
+            )
+        }
+        if (book.day.buysToday > 0) {
+            VSpace(10)
+            Muted("${book.day.buysToday} buy${if (book.day.buysToday == 1) "" else "s"} today.")
+        }
+    }
+}
+
+@Composable
+private fun LabPositionRow(p: PaperLabPosition) {
+    Column(Modifier.fillMaxWidth().padding(vertical = 10.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(p.ticker, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
+            Text(
+                Format.moneyExact(p.value),
+                style = Figures.merge(MaterialTheme.typography.titleSmall),
+                color = Palette.Text,
+            )
+        }
+        VSpace(3)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Muted(
+                "${Format.shares(p.shares)} shares · avg ${Format.moneyExact(p.avgCost)} → ${Format.moneyExact(p.price)}",
+                Modifier.weight(1f),
+            )
+            Text(
+                "${Format.signedMoney(p.pnl)} (${Format.signedPct(p.pnlPct)})",
+                style = Figures.merge(MaterialTheme.typography.bodySmall),
+                color = if (p.pnl >= 0) Palette.Sage else Palette.Coral,
+            )
+        }
+        p.stopPrice?.let {
+            VSpace(2)
+            Muted("Stop at ${Format.moneyExact(it)}")
+        }
+    }
+    HorizontalDivider(color = Palette.Rule.copy(alpha = 0.5f))
 }

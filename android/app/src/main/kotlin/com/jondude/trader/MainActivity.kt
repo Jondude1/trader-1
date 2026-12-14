@@ -47,6 +47,7 @@ import com.jondude.trader.ui.MainViewModel
 import com.jondude.trader.ui.components.EquityIcon
 import com.jondude.trader.ui.components.Muted
 import com.jondude.trader.ui.components.PaperIcon
+import com.jondude.trader.ui.screens.LabBookContent
 import com.jondude.trader.ui.screens.LogContent
 import com.jondude.trader.ui.screens.NewRunContent
 import com.jondude.trader.ui.screens.PaperContent
@@ -156,7 +157,14 @@ private fun TraderNav(vm: MainViewModel) {
                     onRefresh = vm::refreshPaper,
                     onDeposit = vm::deposit,
                     onActNow = vm::actNow,
+                    onOpenLab = { nav.navigate("lab/$it") },
                 )
+            }
+            composable("lab/{name}") { back ->
+                val name = back.arguments?.getString("name").orEmpty()
+                val lab by vm.lab.collectAsStateWithLifecycle()
+                LaunchedEffect(name) { vm.openLabBook(name) }
+                LabBookContent(state = lab, onRefresh = vm::refreshLabBook)
             }
             composable(Tab.Results.route) {
                 val results by vm.results.collectAsStateWithLifecycle()

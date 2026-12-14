@@ -409,6 +409,21 @@ here, sometimes much worse. The crypto book measures whether the
 *momentum-plus-tight-exits* shape has anything to it; it does not
 prove what live trading would have kept.
 
+### Playbook v7: the lab view
+
+No trading changes — v7 opens the lab up to the phone. The scorecard
+always carried the lab books as one-line variants, but the app only
+rendered the three main lines, so no book's positions or trades could
+be seen anywhere. Now `GET /api/v1/paper/lab/{name}` serves one book
+in full — `champion` (the shadow), `tight`, `loose`, `runner`, `fast`,
+`crypto` — priced through the same quote paths as the scorecard:
+cash and total value, the return against the book's *own* base (the
+crypto book's $75 included), its positions with the stop each is
+judged against, its newest 50 trades with the system's reason
+strings, and its buys today. An unknown name is a 404. In the app,
+the scorecard's new **Lab books** list shows every variant; tapping
+one opens that book's page, refetched on open.
+
 ## Data
 
 Free sources only, no accounts or keys:

@@ -297,6 +297,71 @@ data class PaperScorecardLine(
 )
 
 /**
+ * One lab book's line in the scorecard's `variants` array (Playbook v4+):
+ * the signals-only shadow as "champion", the four challengers, and the
+ * crypto book. [returnPct] is measured against the book's own base — the
+ * crypto book's is its $75 stake, not the race's — so the app shows it as
+ * the server computed it and never re-derives it.
+ */
+@Serializable
+data class PaperScorecardVariant(
+    val name: String = "",
+    val value: Double = 0.0,
+    @SerialName("return_pct") val returnPct: Double = 0.0,
+    val trades: Int = 0,
+    @SerialName("win_rate") val winRate: Double? = null,
+    @SerialName("max_drawdown_pct") val maxDrawdownPct: Double = 0.0,
+    @SerialName("started_date") val startedDate: String? = null,
+    val eligible: Boolean = false,
+)
+
+/** How a lab book's scorecard name reads on screen: "tight" → "Tight". */
+fun labBookTitle(name: String): String =
+    name.replaceFirstChar { if (it.isLowerCase()) it.titlecase() else it.toString() }
+
+/**
+ * `GET /api/v1/paper/lab/{name}` (Playbook v7): one lab book opened up —
+ * its cash and value, its positions with the stop each is judged against,
+ * and its own trade log, so the Bitcoin in the crypto book is as visible
+ * as anything Hermes holds.
+ */
+@Serializable
+data class PaperLabBook(
+    val name: String = "",
+    val cash: Double = 0.0,
+    val value: Double = 0.0,
+    /** What the book started with (plus mirrored deposits): its return's denominator. */
+    val base: Double = 0.0,
+    @SerialName("return_pct") val returnPct: Double = 0.0,
+    val positions: List<PaperLabPosition> = emptyList(),
+    val trades: List<PaperTrade> = emptyList(),
+    val day: PaperLabDay = PaperLabDay(),
+)
+
+/** One position in a lab book; [stopPrice] is null for a position that predates stops. */
+@Serializable
+data class PaperLabPosition(
+    val ticker: String,
+    val shares: Double = 0.0,
+    @SerialName("avg_cost") val avgCost: Double = 0.0,
+    val price: Double = 0.0,
+    @SerialName("pnl_pct") val pnlPct: Double = 0.0,
+    @SerialName("stop_price") val stopPrice: Double? = null,
+) {
+    /** What the position is worth now, from the fields the endpoint sends. */
+    val value: Double get() = shares * price
+
+    /** The position's gain or loss in dollars, from the same fields. */
+    val pnl: Double get() = shares * (price - avgCost)
+}
+
+/** A lab book's per-day counters, as the book's risk bookkeeping tracks them. */
+@Serializable
+data class PaperLabDay(
+    @SerialName("buys_today") val buysToday: Int = 0,
+)
+
+/**
  * `GET /api/v1/paper/scorecard`: the Playbook v3 race — Hermes's account
  * against the signals-only shadow and SPY buy-and-hold, all started from
  * the same value on the same day, scored over 60 trading days.
@@ -309,6 +374,8 @@ data class PaperScorecard(
     val real: PaperScorecardLine = PaperScorecardLine(),
     val shadow: PaperScorecardLine = PaperScorecardLine(),
     @SerialName("spy_hold") val spyHold: PaperScorecardLine = PaperScorecardLine(),
+    /** The lab books racing under the three lines (Playbook v4+); empty before the race. */
+    val variants: List<PaperScorecardVariant> = emptyList(),
 )
 
 @Serializable

@@ -14,6 +14,7 @@ Endpoints (all JSON):
 * ``GET  /api/v1/paper``       the paper account Hermes manages, at live prices
 * ``GET  /api/v1/paper/trades``  the paper account's trade log, newest first
 * ``GET  /api/v1/paper/scorecard``  the race: real vs shadow vs SPY, plus the lab and crypto book
+* ``GET  /api/v1/paper/lab/{name}``  one lab book in full: positions, stops, its trades
 * ``GET  /api/v1/paper/context``  the pre-decision context for the v5 panel, read-only
 * ``POST /api/v1/paper/deposit`` add fake money ($50 or $100) to the paper account
 * ``POST /api/v1/paper/act``   run one Hermes decision session right now
@@ -68,6 +69,21 @@ from trader.validation import Splits
 
 MAX_BODY = 64 * 1024
 STALE_AFTER = 12 * 3600  # re-download cached prices older than this
+
+#: The lab-view path prefix: ``/api/v1/paper/lab/<book name>`` (Playbook v7).
+LAB_PREFIX = "/api/v1/paper/lab/"
+
+
+class LabNotFoundError(Exception):
+    """A lab-view path named a book that does not exist: a 404, not a 400."""
+
+
+def lab_name(path: str) -> str | None:
+    """The book name in a lab-view path, or None when the path is not one."""
+    if not path.startswith(LAB_PREFIX):
+        return None
+    name = path[len(LAB_PREFIX) :]
+    return name if name and "/" not in name else None
 
 
 def cached_loader(
@@ -170,13 +186,18 @@ class TraderAPI:
             ("POST", "/api/v1/paper/panel-mode"): lambda b, _q: self.paper_panel_mode(b),
         }
         route = routes.get((method, path))
-        if route is None:
+        name = lab_name(path)
+        if route is None and not (method == "GET" and name is not None):
             known = {p for _, p in routes}
-            if path in known:
+            if path in known or name is not None:
                 return HTTPStatus.METHOD_NOT_ALLOWED, {"error": f"{method} not allowed here"}
             return HTTPStatus.NOT_FOUND, {"error": f"no such endpoint {path}"}
         try:
-            return HTTPStatus.OK, route(body, query)
+            if route is not None:
+                return HTTPStatus.OK, route(body, query)
+            return HTTPStatus.OK, self.paper_lab(name or "")
+        except LabNotFoundError as exc:
+            return HTTPStatus.NOT_FOUND, {"error": str(exc)}
         except (RequestError, DataError, BacktestError, ValueError) as exc:
             return HTTPStatus.BAD_REQUEST, {"error": str(exc)}
 
@@ -239,7 +260,14 @@ class TraderAPI:
         self.paper.mirror_deposit(float(data["amount"]), quotes.get("SPY"))
         return self.paper_snapshot()
 
-    def paper_scorecard(self) -> dict[str, Any]:
+    def _all_book_quotes(self) -> dict[str, float]:
+        """Quotes covering every book: the real account, the lab, crypto.
+
+        The watchlist and the real holdings come first; whatever the
+        shadow, challenger and crypto books hold is fetched on top —
+        crypto tickers are in no watchlist, so without this the lab
+        books would be valued at stale last prices.
+        """
         quotes = self._paper_quotes()
         extra = [
             t
@@ -250,11 +278,35 @@ class TraderAPI:
         extra += [t for t in self.paper.crypto_book().held_tickers() if t not in quotes]
         if extra:
             quotes.update(prices_from_details(self.quote_details(extra)))
+        return quotes
+
+    def _ensure_books(self, quotes: dict[str, float]) -> None:
+        """Seed the race and every lab book that has not started yet."""
         before = self.paper.snapshot(quotes)
         self.paper.ensure_race(float(before["total_value"]), quotes.get("SPY"), self.now_fn())
         self.paper.ensure_variants(float(before["total_value"]), self.now_fn())
         self.paper.ensure_crypto(self.now_fn())
+
+    def paper_scorecard(self) -> dict[str, Any]:
+        quotes = self._all_book_quotes()
+        self._ensure_books(quotes)
         return self.paper.scorecard(quotes)
+
+    def paper_lab(self, name: str) -> dict[str, Any]:
+        """One lab book in full (Playbook v7), priced like the scorecard.
+
+        Read-only in the same sense the scorecard read is: the books are
+        seeded if they have not started, and valued at live quotes —
+        nothing trades. An unknown name is a 404.
+        """
+        if self.paper.lab_book(name) is None:
+            raise LabNotFoundError(f"no lab book named {name}")
+        quotes = self._all_book_quotes()
+        self._ensure_books(quotes)
+        detail = self.paper.lab_snapshot(name, quotes)
+        if detail is None:  # pragma: no cover - the name was checked above
+            raise LabNotFoundError(f"no lab book named {name}")
+        return detail
 
     def paper_act(self) -> dict[str, Any]:
         with self.lock:
