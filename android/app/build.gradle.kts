@@ -84,9 +84,11 @@ kotlin {
 // Robolectric's own downloader is flaky on CI runners, so Gradle fetches the Android
 // framework jars it needs (API 34 for @Config in the tests, 35 for the app's own resources)
 // and Robolectric runs offline.
-val robolectricSdk: Configuration by configurations.creating { isTransitive = false }
+// One configuration per jar: in a single one Gradle would keep only the newest version.
+val robolectricSdk34: Configuration by configurations.creating { isTransitive = false }
+val robolectricSdk35: Configuration by configurations.creating { isTransitive = false }
 val robolectricJars = tasks.register<Copy>("robolectricJars") {
-    from(robolectricSdk)
+    from(robolectricSdk34, robolectricSdk35)
     into(layout.buildDirectory.dir("robolectric-jars"))
 }
 tasks.withType<Test>().configureEach {
@@ -120,8 +122,8 @@ dependencies {
     debugImplementation(libs.compose.ui.tooling)
     debugImplementation(libs.compose.ui.test.manifest)
 
-    robolectricSdk("org.robolectric:android-all-instrumented:14-robolectric-10818077-i7")
-    robolectricSdk("org.robolectric:android-all-instrumented:15-robolectric-12650502-i7")
+    robolectricSdk34("org.robolectric:android-all-instrumented:14-robolectric-10818077-i7")
+    robolectricSdk35("org.robolectric:android-all-instrumented:15-robolectric-12650502-i7")
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)
     testImplementation(libs.robolectric)
