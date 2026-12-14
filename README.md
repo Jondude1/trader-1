@@ -270,6 +270,52 @@ by itself — promotion is Jon's call, made from the nightly reports, and
 applied by hand. Until the window matures, treat the daily standings as
 what they mostly are on a ~$100 book: noise with a storyline.
 
+### Playbook v5: the four-seat panel
+
+Jon's standing rule: every trading decision for the real book is run
+through four minds — **Helios, Hermes, Claude and Google** — each
+forming its own conclusion independently, then a consensus, every time.
+The panel convenes outside this service (a Helios cycle fetches the
+context, collects the four blind ballots, and submits the consensus);
+the service exposes the plumbing and enforces the rules in code:
+
+- `GET /api/v1/paper/context` — the exact pre-decision context a
+  session would use right now: the account, positions with their entry/
+  stop/R stats, the qualified candidates, the earnings-vetoed names,
+  the risk state — plus `pending_code_exits`, the code exits that
+  *would* fire if a session ran now, computed without executing
+  anything. Read-only.
+- `POST /api/v1/paper/panel-act` — the seats' votes and the panel's
+  decision (the same shape a Hermes reply takes). The session pipeline
+  runs exactly as for Hermes — day roll, backfill, code exits first,
+  breakers, qualification — with the panel decision in place of the
+  Hermes call, and the votes plus the per-decision consensus outcomes
+  stored in the session record.
+- `POST /api/v1/paper/panel-mode` — `{"enabled": true|false}` persists
+  the panel switch in the state file.
+
+**The consensus, verified in code, not taken on trust.** A buy needs at
+least **3 of the 4 seats** naming the same ticker; a discretionary sell
+needs the same. When fewer than four seats voted, *every* seat present
+must agree — a missing seat raises the bar, never lowers it. Any seat's
+**veto** naming a ticker blocks its buy outright, however the rest
+voted. Holds need nothing. And consensus is necessary, not sufficient:
+qualification, code sizing, the position caps and the breakers still
+apply after it, exactly as they do to Hermes.
+
+**What never waits for the panel.** The code exits — stop-loss, VWAP
+loss, profit target, time stop — and the breakers fire first inside a
+panel session and on their own in the guardian and the 15:55 flatten,
+panel or no panel. The shadow and challenger books never panel at all:
+they are the control group the panel is scored against.
+
+**Panel mode.** While the switch is on, the loop stops running
+automatic real-book sessions at the half-hour slots and leaves them to
+the panel cycle; the guardian, the flatten and the mechanical books
+carry on unchanged. `panel-act` works in either mode — an explicit
+external decision is always honored — which is how proof cycles run
+before the switch is flipped.
+
 The loop is its own systemd user service on Nexus, next to `trader.service`:
 
 ```ini

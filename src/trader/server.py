@@ -14,8 +14,11 @@ Endpoints (all JSON):
 * ``GET  /api/v1/paper``       the paper account Hermes manages, at live prices
 * ``GET  /api/v1/paper/trades``  the paper account's trade log, newest first
 * ``GET  /api/v1/paper/scorecard``  the race: real vs shadow vs SPY, plus the v4 lab
+* ``GET  /api/v1/paper/context``  the pre-decision context for the v5 panel, read-only
 * ``POST /api/v1/paper/deposit`` add fake money ($50 or $100) to the paper account
 * ``POST /api/v1/paper/act``   run one Hermes decision session right now
+* ``POST /api/v1/paper/panel-act``  run one four-seat panel session (v5)
+* ``POST /api/v1/paper/panel-mode``  turn the v5 panel mode on or off
 
 It listens on 127.0.0.1 unless told otherwise. To reach it from a phone, bind
 it to the machine's Tailscale address (``--host 100.x.y.z``) rather than to
@@ -53,7 +56,14 @@ from trader.service import (
     run_request,
     strategy_catalog,
 )
-from trader.session import SignalsFn, next_session_after, run_session
+from trader.session import (
+    SignalsFn,
+    next_session_after,
+    panel_context,
+    parse_panel_payload,
+    run_panel_session,
+    run_session,
+)
 from trader.validation import Splits
 
 MAX_BODY = 64 * 1024
@@ -153,8 +163,11 @@ class TraderAPI:
             ("GET", "/api/v1/paper"): lambda _b, _q: self.paper_snapshot(),
             ("GET", "/api/v1/paper/trades"): lambda _b, q: self.paper_trades(q),
             ("GET", "/api/v1/paper/scorecard"): lambda _b, _q: self.paper_scorecard(),
+            ("GET", "/api/v1/paper/context"): lambda _b, _q: self.paper_context(),
             ("POST", "/api/v1/paper/deposit"): lambda b, _q: self.paper_deposit(b),
             ("POST", "/api/v1/paper/act"): lambda _b, _q: self.paper_act(),
+            ("POST", "/api/v1/paper/panel-act"): lambda b, _q: self.paper_panel_act(b),
+            ("POST", "/api/v1/paper/panel-mode"): lambda b, _q: self.paper_panel_mode(b),
         }
         route = routes.get((method, path))
         if route is None:
@@ -251,6 +264,49 @@ class TraderAPI:
                 now=self.now_fn(),
             )
         return {"session": session, "snapshot": self.paper_snapshot()}
+
+    # -- the Playbook v5 panel ----------------------------------------------
+
+    def paper_context(self) -> dict[str, Any]:
+        """The panel's pre-decision context; read-only, never trades."""
+        return panel_context(
+            self.paper,
+            quotes_fn=self.quote_details,
+            signals_fn=self.signals_fn,
+            now=self.now_fn(),
+        )
+
+    def paper_panel_act(self, body: bytes) -> dict[str, Any]:
+        """Run one panel session from the seats' votes and their decision.
+
+        The payload is validated strictly (:func:`parse_panel_payload`)
+        and the consensus is verified in code inside the session; the
+        response is the same shape as ``paper_act``'s.
+        """
+        try:
+            data = json.loads(body or b"{}")
+        except json.JSONDecodeError:
+            raise RequestError("the request body is not valid JSON") from None
+        panel = parse_panel_payload(data)
+        with self.lock:
+            session = run_panel_session(
+                self.paper,
+                panel,
+                quotes_fn=self.quote_details,
+                signals_fn=self.signals_fn,
+                now=self.now_fn(),
+            )
+        return {"session": session, "snapshot": self.paper_snapshot()}
+
+    def paper_panel_mode(self, body: bytes) -> dict[str, Any]:
+        """Persist the panel switch: ``{"enabled": bool}`` in, the flag out."""
+        try:
+            data = json.loads(body or b"{}")
+        except json.JSONDecodeError:
+            raise RequestError("the request body is not valid JSON") from None
+        if not isinstance(data, dict) or not isinstance(data.get("enabled"), bool):
+            raise RequestError('panel-mode needs a JSON object like {"enabled": true}')
+        return {"panel_mode": self.paper.set_panel_mode(data["enabled"])}
 
 
 def make_handler(api: TraderAPI) -> type[BaseHTTPRequestHandler]:
