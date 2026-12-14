@@ -100,15 +100,8 @@ amount on its form only sizes the simulation.
   as the newest GitHub Release. The app checks on its own and installs it in two taps. The
   signing key in `android/keystore/` must never change, or phones refuse the update.
 
-Running the service on a home machine reached over Tailscale:
-
-```bash
-export TRADER_API_TOKEN=pick-a-long-random-string   # optional password for the app
-trader serve --host 0.0.0.0                          # bind wider only behind Tailscale
-```
-
-In the app, open Settings, enter the machine's Tailscale name or address (port 8770 is
-added) and the token, then tap Test connection. A systemd unit keeps it running:
+On Nexus the service runs as the `trader` systemd user service on port 8772, with no
+`TRADER_API_TOKEN` — it is only reachable on the home network and over Tailscale:
 
 ```ini
 # ~/.config/systemd/user/trader.service
@@ -116,8 +109,7 @@ added) and the token, then tap Test connection. A systemd unit keeps it running:
 Description=trader-1 backtest service
 [Service]
 WorkingDirectory=%h/trader-1
-Environment=TRADER_API_TOKEN=pick-a-long-random-string
-ExecStart=%h/trader-1/.venv/bin/trader serve --host 0.0.0.0
+ExecStart=%h/trader-1/.venv/bin/trader serve --host 0.0.0.0 --port 8772
 Restart=on-failure
 [Install]
 WantedBy=default.target
@@ -125,6 +117,12 @@ WantedBy=default.target
 
 `systemctl --user enable --now trader`, then commit `research/log.jsonl` from that machine now
 and then so the log on GitHub stays complete.
+
+The app connects to it automatically — no address or token to type. It probes Nexus's
+Tailscale address first, then its home-network address, and remembers whichever answered.
+Settings → Test connection checks it. To run the service somewhere else instead, Settings →
+Advanced allows a manual address/token override (port 8770 is added if you leave it out);
+"Use automatic instead" clears it.
 
 The app's own checks: `cd android && ./gradlew :core:test :app:recordRoborazziDebug
 :app:lintDebug`. `tests/test_app_contract.py` keeps the results file and the app's sample

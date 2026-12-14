@@ -3,6 +3,7 @@ package com.jondude.trader
 import android.app.Application
 import android.content.Context
 import com.jondude.trader.core.NexusClient
+import com.jondude.trader.core.NexusResolver
 import com.jondude.trader.core.ResultsClient
 import com.jondude.trader.core.TraderException
 import com.jondude.trader.core.UpdateChecker
@@ -31,10 +32,22 @@ class AppContainer(context: Context) {
         setLastCheck = { settings.lastUpdateCheck = it },
     )
 
-    /** A client for the trader service on Nexus, or a friendly error when it isn't set up. */
+    /**
+     * A client for the trader service on Nexus. With a manual override saved
+     * it uses that address and token; otherwise it uses the address automatic
+     * discovery found last time, or finds it now and remembers the winner.
+     * Blocking (network probes) — call it off the main thread.
+     */
     fun nexus(): NexusClient {
         val s = settings.nexus.value
-        if (!s.configured) throw TraderException("Add the Nexus address in Settings first.")
-        return NexusClient(s.address, s.token.ifBlank { null }, http)
+        if (s.hasOverride) return NexusClient(s.address, s.token.ifBlank { null }, http)
+        if (s.autoBaseUrl.isNotBlank()) return NexusClient(s.autoBaseUrl, null, http)
+        val found = NexusResolver(http).resolve()
+            ?: throw TraderException(
+                "Couldn't reach the trader service on Nexus. " +
+                    "Check that Tailscale is on, or that you're on your home network.",
+            )
+        settings.saveAutoBaseUrl(found)
+        return NexusClient(found, null, http)
     }
 }

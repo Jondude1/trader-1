@@ -18,6 +18,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -49,6 +50,7 @@ fun SettingsContent(
     update: UpdateState,
     versionName: String,
     onSaveNexus: (String, String) -> Unit,
+    onUseAutomatic: () -> Unit,
     onTest: () -> Unit,
     onCheckUpdates: () -> Unit,
     onInstall: (UpdateInfo) -> Unit,
@@ -56,6 +58,7 @@ fun SettingsContent(
 ) {
     var address by rememberSaveable(nexus.address) { mutableStateOf(nexus.address) }
     var token by rememberSaveable(nexus.token) { mutableStateOf(nexus.token) }
+    var advancedExpanded by rememberSaveable { mutableStateOf(false) }
     val dirty = address.trim() != nexus.address || token.trim() != nexus.token
     Column(
         modifier
@@ -66,36 +69,18 @@ fun SettingsContent(
             .padding(bottom = 32.dp),
     ) {
         SectionTitle("Nexus")
-        Muted("New runs happen on the trader service on Nexus, reached over Tailscale.")
-        VSpace(12)
-        OutlinedTextField(
-            value = address,
-            onValueChange = { address = it },
-            label = { Text("Address") },
-            placeholder = { Text("nexus or 100.x.y.z") },
-            supportingText = { Text("Port 8770 is added if you leave it out.") },
-            singleLine = true,
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
-            modifier = Modifier.fillMaxWidth(),
-        )
-        OutlinedTextField(
-            value = token,
-            onValueChange = { token = it },
-            label = { Text("Access token (optional)") },
-            supportingText = { Text("Only if the service was started with TRADER_API_TOKEN.") },
-            singleLine = true,
-            visualTransformation = PasswordVisualTransformation(),
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-            modifier = Modifier.fillMaxWidth(),
-        )
-        VSpace(4)
-        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            Button(onClick = { onSaveNexus(address, token) }, enabled = dirty) { Text("Save") }
-            OutlinedButton(
-                onClick = onTest,
-                enabled = nexus.configured && !dirty && connection !is ConnectionTest.Testing,
-            ) { Text(if (connection is ConnectionTest.Testing) "Testing" else "Test connection") }
+        Muted("The app finds the trader service on Nexus by itself — no address or token to type.")
+        VSpace(6)
+        when {
+            nexus.hasOverride -> Muted("Using the custom address below instead of automatic discovery.")
+            nexus.autoBaseUrl.isNotBlank() -> Muted("Last found at ${nexus.autoBaseUrl}.")
+            else -> Muted("It checks Nexus over Tailscale first, then on your home network.")
         }
+        VSpace(12)
+        OutlinedButton(
+            onClick = onTest,
+            enabled = !dirty && connection !is ConnectionTest.Testing,
+        ) { Text(if (connection is ConnectionTest.Testing) "Testing" else "Test connection") }
         VSpace(10)
         when (connection) {
             is ConnectionTest.Ok -> Row(verticalAlignment = Alignment.CenterVertically) {
@@ -113,18 +98,56 @@ fun SettingsContent(
         Panel {
             Text("Starting the service on Nexus", style = MaterialTheme.typography.titleSmall)
             VSpace(6)
-            Muted("In the trader-1 folder, after one backtest has locked the test period:")
+            Muted(
+                "On Nexus it runs as the trader systemd user service on port 8772, with no token. " +
+                    "The app connects to it automatically.",
+            )
             VSpace(6)
             Text(
-                "trader serve --host 0.0.0.0",
+                "systemctl --user enable --now trader",
                 style = Figures.merge(MaterialTheme.typography.bodyMedium),
                 color = Palette.Brass,
             )
-            VSpace(6)
-            Muted(
-                "Listen on 0.0.0.0 only behind Tailscale, and set TRADER_API_TOKEN first for a password. " +
-                    "The README has a service file that keeps it running.",
+        }
+        VSpace(12)
+        TextButton(onClick = { advancedExpanded = !advancedExpanded }) {
+            Text(if (advancedExpanded) "Hide advanced" else "Advanced — custom service address")
+        }
+        if (advancedExpanded) {
+            Muted("Only for a trader service running somewhere other than Nexus. Port 8770 is added if you leave it out.")
+            VSpace(8)
+            OutlinedTextField(
+                value = address,
+                onValueChange = { address = it },
+                label = { Text("Address") },
+                placeholder = { Text("nexus or 100.x.y.z") },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                modifier = Modifier.fillMaxWidth(),
             )
+            OutlinedTextField(
+                value = token,
+                onValueChange = { token = it },
+                label = { Text("Access token (optional)") },
+                supportingText = { Text("Only if that service was started with TRADER_API_TOKEN.") },
+                singleLine = true,
+                visualTransformation = PasswordVisualTransformation(),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            VSpace(4)
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Button(onClick = { onSaveNexus(address, token) }, enabled = dirty) { Text("Save") }
+                if (nexus.hasOverride) {
+                    OutlinedButton(
+                        onClick = {
+                            address = ""
+                            token = ""
+                            onUseAutomatic()
+                        },
+                    ) { Text("Use automatic instead") }
+                }
+            }
         }
 
         SectionTitle("Updates")
