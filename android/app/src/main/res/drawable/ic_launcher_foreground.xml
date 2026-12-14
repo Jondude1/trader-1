@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Two equity lines: the strategy (brass) against buy-and-hold (sky), on a baseline. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FF3A4A60"
+        android:strokeWidth="2"
+        android:pathData="M30,74 L78,74" />
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FF7FA7D9"
+        android:strokeWidth="3.5"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M30,66 L40,58 L47,66 L56,50 L63,58 L78,36" />
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFE2B65C"
+        android:strokeWidth="5"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M30,62 L40,55 L47,58 L56,46 L63,49 L78,34" />
+</vector>

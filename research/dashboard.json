@@ -1,0 +1,25 @@
+{
+  "runs": [
+    {
+      "title": "200-day trend on SPY",
+      "kind": "backtest",
+      "tickers": ["SPY"],
+      "strategy": "sma_trend",
+      "params": {"lookback": 200}
+    },
+    {
+      "title": "200-day trend on SPY, TLT and GLD",
+      "kind": "backtest",
+      "tickers": ["SPY", "TLT", "GLD"],
+      "strategy": "sma_trend",
+      "params": {"lookback": 200}
+    },
+    {
+      "title": "Walk-forward trend on SPY",
+      "kind": "walkforward",
+      "tickers": ["SPY"],
+      "strategy": "sma_trend",
+      "grid": {"lookback": [100, 150, 200, 250]}
+    }
+  ]
+}

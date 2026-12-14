@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -20,6 +21,7 @@ from trader.report import scorecard, verdict
 from trader.research_log import LOG_FILE, ResearchLog
 from trader.strategies import REGISTRY, BuyAndHold, LookAheadError, assert_causal, make_strategy
 from trader.validation import (
+    DASHBOARD_FILE,
     SPLIT_NAMES,
     SPLITS_FILE,
     Splits,
@@ -142,6 +144,29 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--log", default=str(LOG_FILE))
 
     sub.add_parser("strategies", help="list built-in strategies")
+
+    p = sub.add_parser("export", help="write the daily results file the phone app reads")
+    p.add_argument("--dashboard", default=str(DASHBOARD_FILE), help="runs to include")
+    p.add_argument("--source", choices=SOURCES, default="yahoo")
+    p.add_argument("--data-dir", default="data")
+    p.add_argument("--cache-dir", default=str(DEFAULT_CACHE))
+    p.add_argument("--log", default=str(LOG_FILE))
+    p.add_argument("--splits", default=str(SPLITS_FILE))
+    p.add_argument("--out", default="results/latest.json")
+
+    p = sub.add_parser("serve", help="run the JSON API the phone app uses for new backtests")
+    p.add_argument("--host", default="127.0.0.1", help="use your Tailscale address, not 0.0.0.0")
+    p.add_argument("--port", type=int, default=8770)
+    p.add_argument("--source", choices=SOURCES, default="yahoo")
+    p.add_argument("--data-dir", default="data")
+    p.add_argument("--cache-dir", default=str(DEFAULT_CACHE))
+    p.add_argument("--log", default=str(LOG_FILE))
+    p.add_argument("--splits", default=str(SPLITS_FILE))
+    p.add_argument(
+        "--token",
+        default=os.environ.get("TRADER_API_TOKEN"),
+        help="shared secret the app must send (default: $TRADER_API_TOKEN, none if unset)",
+    )
     return parser
 
 
@@ -376,6 +401,51 @@ def cmd_log(args: argparse.Namespace) -> int:
     return 0
 
 
+def _locked_splits(path: str) -> Splits:
+    splits = load_splits(Path(path))
+    if splits is None:
+        raise CliError(
+            f"no split dates in {path}; run one backtest first so the test period gets locked"
+        )
+    return splits
+
+
+def cmd_export(args: argparse.Namespace) -> int:
+    from trader.server import cached_loader
+    from trader.service import build_bundle
+
+    try:
+        specs = json.loads(Path(args.dashboard).read_text())["runs"]
+    except (OSError, KeyError, json.JSONDecodeError) as exc:
+        raise CliError(f"could not read the runs to export from {args.dashboard}: {exc}") from None
+    load = cached_loader(args.source, cache_dir=args.cache_dir, data_dir=args.data_dir)
+    bundle = build_bundle(
+        specs, load, _locked_splits(args.splits), ResearchLog(Path(args.log)), args.source
+    )
+    out = Path(args.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(bundle, separators=(",", ":"), allow_nan=False) + "\n")
+    gate = "passed" if bundle["selfcheck"] and bundle["selfcheck"]["ok"] else "FAILED"
+    print(f"Wrote {len(bundle['runs'])} run(s) to {out}; gate check {gate}.")
+    return 0 if gate == "passed" else 1
+
+
+def cmd_serve(args: argparse.Namespace) -> int:  # pragma: no cover - blocks until stopped
+    from trader.server import TraderAPI, cached_loader, serve
+
+    api = TraderAPI(
+        cached_loader(args.source, cache_dir=args.cache_dir, data_dir=args.data_dir),
+        _locked_splits(args.splits),
+        ResearchLog(Path(args.log)),
+        args.source,
+        token=args.token,
+    )
+    if args.host in ("0.0.0.0", "::") and not args.token:
+        print("WARNING: listening on every network with no token. Prefer your Tailscale address.")
+    serve(api, args.host, args.port)
+    return 0
+
+
 def cmd_strategies(_: argparse.Namespace) -> int:
     for name, cls in sorted(REGISTRY.items()):
         doc = (cls.__doc__ or "").strip().splitlines()[0] if cls.__doc__ else ""
@@ -390,6 +460,8 @@ COMMANDS = {
     "selfcheck": cmd_selfcheck,
     "log": cmd_log,
     "strategies": cmd_strategies,
+    "export": cmd_export,
+    "serve": cmd_serve,
 }
 
 

@@ -29,6 +29,8 @@ from trader.metrics import summarize
 from trader.strategies.base import Strategy
 
 SPLITS_FILE = Path("research") / "splits.json"
+#: The example runs published every day for the phone app.
+DASHBOARD_FILE = Path("research") / "dashboard.json"
 SPLIT_NAMES = ("train", "validation", "research", "test", "all")
 
 
