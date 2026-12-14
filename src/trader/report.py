@@ -21,7 +21,7 @@ ROWS: tuple[tuple[str, str, str], ...] = (
     ("turnover_per_year", "Turnover per year", "num2"),
     ("costs_paid", "Costs paid ($)", "money"),
     ("psr", "Chance Sharpe > 0 (PSR)", "pct"),
-    ("dsr", "Chance of real skill (DSR)", "pct"),
+    ("dsr", "Sharpe > 0 after all tries (DSR)", "pct"),
 )
 
 # Which direction is better, for the "beats buy-and-hold" lines.
@@ -96,7 +96,8 @@ def verdict(
     dsr = strategy.get("dsr")
     if dsr is not None and dsr == dsr:
         lines.append(
-            f"After counting {strategy.get('trials', '?')} variant(s) tried, the chance this is "
-            f"real skill rather than luck is about {dsr * 100:.0f}%."
+            f"After counting {strategy.get('trials', '?')} variant(s) tried, the chance its true "
+            f"Sharpe is above zero is about {dsr * 100:.0f}%. That is not a test of beating "
+            "buy-and-hold; compare the columns for that."
         )
     return lines

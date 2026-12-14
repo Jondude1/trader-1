@@ -42,7 +42,7 @@ def test_backtest_locks_splits_and_logs(workdir: Path, capsys: pytest.CaptureFix
     assert code == 0
     assert "Locked the split dates" in out
     assert "buy-and-hold" in out and "@2x costs" in out
-    assert "Max drawdown" in out and "Chance of real skill" in out
+    assert "Max drawdown" in out and "Sharpe > 0 after all tries" in out
     assert (workdir / "research" / "splits.json").exists()
     entries = [json.loads(x) for x in (workdir / "research/log.jsonl").read_text().splitlines()]
     assert entries[0]["params"] == {"band": 0.0, "lookback": 100}

@@ -19,7 +19,8 @@ or paper. That comes much later, and only after a strategy passes these tests.
 | A fair benchmark | Buy-and-hold runs through the same engine, same costs, same days. The test suite checks the engine reproduces a closed-form buy-and-hold to 11 significant digits. |
 | Locked test period | `research/splits.json` fixes train, validation and test dates. The CLI refuses to touch the test period without `--final` and warns every time after the first. |
 | Walk-forward | Settings are picked on a rolling training window and scored on the next window the picker never saw; the unseen windows are stitched into one result. |
-| Every attempt counted | Every run is appended to `research/log.jsonl`. The trial count feeds the **Deflated Sharpe Ratio**: the chance a result is skill rather than the luck of trying many variants. |
+| Every attempt counted | Every run is appended to `research/log.jsonl`. The trial count feeds the **Deflated Sharpe Ratio**: the chance a result's true Sharpe is above zero once the luck of trying many variants is
+allowed for. |
 
 ## Quick start
 
@@ -37,20 +38,25 @@ trader backtest --tickers SPY --strategy sma_trend --param lookback=200 \
   --note "trend should cut drawdowns"
 ```
 
-`backtest` prints a scorecard like this (numbers here are from synthetic test data, not SPY):
+`backtest` prints a scorecard. This is the 200-day trend rule on SPY over the research
+period (Feb 1993 to Dec 2019, Yahoo prices, from the first real-data CI run):
 
 ```
                             sma_trend   sma_trend @2x costs   buy-and-hold
-Total return                   628.4%                599.7%        2116.1%
-Yearly growth (CAGR)            11.0%                 10.8%          17.7%
-Sharpe                           0.69                  0.68           0.90
-Max drawdown                   -26.1%                -26.9%         -30.0%
-Costs paid ($)                 11,471                22,308             30
-Chance of real skill (DSR)      99.9%                     -              -
+Yearly growth (CAGR)             7.2%                  7.0%           9.7%
+Volatility (yearly)             11.9%                 11.9%          18.1%
+Sharpe                           0.65                  0.63           0.60
+Max drawdown                   -28.0%                -28.9%         -55.2%
+Orders                            179                   179              1
+Costs paid ($)                 15,073                29,188             30
 
-At double costs it beats buy-and-hold on: max drawdown, volatility (yearly).
-Doubling costs takes 0.23 points a year off its growth.
+At double costs it beats buy-and-hold on: sharpe, sortino, max drawdown, calmar, volatility (yearly).
+Doubling costs takes 0.21 points a year off its growth.
 ```
+
+It grew more slowly than holding SPY but roughly halved the worst drawdown. That is one
+variant on one ticker, on data a published rule was already known to fit, so it is an
+example of the output, not evidence of an edge.
 
 ## Commands
 
