@@ -1,3 +1,161 @@
 # trader-1
 
-Backtesting and research for a trading bot, built in stages. Stage 0 (the backtesting harness) is in progress.
+An honest backtesting harness: stage 0 of the trading bot plan. It runs a strategy on past
+daily prices, charges realistic trading costs, and scores it against plain buy-and-hold, with
+the guard rails that stop you fooling yourself built in.
+
+**No money is at risk here.** This repo has no broker connection and places no orders, real
+or paper. That comes much later, and only after a strategy passes these tests.
+
+[![CI](https://github.com/Jondude1/trader-1/actions/workflows/ci.yml/badge.svg)](https://github.com/Jondude1/trader-1/actions/workflows/ci.yml)
+[![Real-data backtest](https://github.com/Jondude1/trader-1/actions/workflows/real-data.yml/badge.svg)](https://github.com/Jondude1/trader-1/actions/workflows/real-data.yml)
+
+## What it does
+
+| Guard rail | How it's enforced |
+| --- | --- |
+| No look-ahead | A weight decided at a day's close only trades at the **next open**; the engine applies the shift, not the strategy. `assert_causal` proves a strategy never reads future bars, and every built-in strategy is tested with it. |
+| Every cost counted | Each trade pays half the bid-ask spread, slippage, commission and any per-order fee. Every run is repeated at **double costs**. |
+| A fair benchmark | Buy-and-hold runs through the same engine, same costs, same days. The test suite checks the engine reproduces a closed-form buy-and-hold to 11 significant digits. |
+| Locked test period | `research/splits.json` fixes train, validation and test dates. The CLI refuses to touch the test period without `--final` and warns every time after the first. |
+| Walk-forward | Settings are picked on a rolling training window and scored on the next window the picker never saw; the unseen windows are stitched into one result. |
+| Every attempt counted | Every run is appended to `research/log.jsonl`. The trial count feeds the **Deflated Sharpe Ratio**: the chance a result is skill rather than the luck of trying many variants. |
+
+## Quick start
+
+Needs Python 3.11 or newer.
+
+```bash
+git clone https://github.com/Jondude1/trader-1.git
+cd trader-1
+python -m venv .venv && source .venv/bin/activate
+pip install -e ".[yahoo,dev]"
+
+trader fetch SPY TLT GLD                 # free daily prices from Yahoo, cached in data/
+trader selfcheck --tickers SPY TLT GLD   # the stage 0 gate on real data
+trader backtest --tickers SPY --strategy sma_trend --param lookback=200 \
+  --note "trend should cut drawdowns"
+```
+
+`backtest` prints a scorecard like this (numbers here are from synthetic test data, not SPY):
+
+```
+                            sma_trend   sma_trend @2x costs   buy-and-hold
+Total return                   628.4%                599.7%        2116.1%
+Yearly growth (CAGR)            11.0%                 10.8%          17.7%
+Sharpe                           0.69                  0.68           0.90
+Max drawdown                   -26.1%                -26.9%         -30.0%
+Costs paid ($)                 11,471                22,308             30
+Chance of real skill (DSR)      99.9%                     -              -
+
+At double costs it beats buy-and-hold on: max drawdown, volatility (yearly).
+Doubling costs takes 0.23 points a year off its growth.
+```
+
+## Commands
+
+| Command | What it does |
+| --- | --- |
+| `trader fetch SPY QQQ [--source yahoo\|stooq]` | Download full daily history and cache it in `data/cache/`. |
+| `trader backtest --tickers SPY --strategy sma_trend --param lookback=200` | Run a strategy vs buy-and-hold at 1x and 2x costs. `--out runs/x` saves equity curves, trades and a summary. |
+| `trader walkforward --tickers SPY --grid lookback=100,150,200` | Choose settings on past windows, score on unseen ones (`--train-years 5 --test-years 1` by default). |
+| `trader selfcheck --tickers SPY` | Check the engine reproduces buy-and-hold exactly on this data, and that no built-in strategy peeks at the future. |
+| `trader log` | Every run so far, how many distinct variants you've tried, and how often the test period was used. |
+| `trader strategies` | List the built-in strategies. |
+
+Useful options on `backtest` and `walkforward`:
+
+- `--split research` (default) uses train plus validation. `train`, `validation`, `test` and
+  `all` are the others; `test` and `all` need `--final`.
+- `--start` / `--end` narrow the period, but can't stretch past the chosen split.
+- Costs: `--half-spread-bps 1 --slippage-bps 2 --commission-bps 0 --fee-per-order 0` are the
+  defaults, reasonable for liquid ETFs. Raise them for small stocks or crypto.
+- `--cash-rate 0.04` earns interest on idle cash. `--capital 100000` sets the start.
+- `--source csv --data-dir mydata` reads `mydata/<TICKER>.csv` (any CSV with date, open,
+  high, low, close, volume columns, e.g. a broker export).
+- `--no-log` skips the research log. Use it only for runs that aren't a new idea, like CI.
+
+## Data
+
+Free sources only, no accounts or keys:
+
+- **Yahoo Finance** via `yfinance` (the default): split- and dividend-adjusted.
+- **Stooq**: plain CSV download, adjusted, no extra package.
+- **Your own CSVs**.
+
+Every file is checked on load: dates unique and in order, no missing prices, prices above
+zero, open and close inside the day's high-low. Several tickers are aligned on the days they
+all traded.
+
+One honest limit: these free sources only list tickers that exist today. A backtest that
+picks *individual stocks* from today's list has survivorship bias (the delisted losers are
+missing). Broad ETFs, which this stage uses, are not affected. Clean delisted-stock data
+(Norgate, about $630 a year) is a stage 1+ decision.
+
+## Writing a strategy
+
+```python
+import pandas as pd
+from trader.data import PriceData
+from trader.strategies.base import Strategy
+
+
+class Momentum(Strategy):
+    """Hold each ticker whose 12-month return is positive."""
+
+    name = "momentum"
+
+    def __init__(self, lookback: int = 252) -> None:
+        super().__init__(lookback=lookback)
+        self.lookback = lookback
+
+    def target_weights(self, prices: PriceData) -> pd.DataFrame:
+        # Row t may use data up to and including day t; it trades at t+1's open.
+        up = prices.close.pct_change(self.lookback) > 0
+        return up.astype(float) / len(prices.tickers)
+```
+
+Register it in `src/trader/strategies/__init__.py` (`REGISTRY`), add it to the causality test
+in `tests/test_strategies.py` (it runs over every registered strategy automatically), and write
+its hypothesis in `research/IDEAS.md` **before** you run it.
+
+Weights are the fraction of equity per ticker. Long-only, adding up to at most 1, is the
+default the engine accepts (`allow_short` and `max_gross` relax it). A row that doesn't
+change from the day before doesn't trade, so positions drift like a real holding.
+
+## How the numbers are computed
+
+- Trades fill at the next day's open. Cost per trade = notional x (half-spread + slippage +
+  commission) + fee per order, paid from cash. Shares can be fractional.
+- Equity is marked at each close. Returns, Sharpe and volatility use 252 trading days a year.
+- **PSR** (Probabilistic Sharpe Ratio): chance the true Sharpe is above 0, allowing for the
+  number of days and for skewed, fat-tailed returns.
+- **DSR** (Deflated Sharpe Ratio): the same, but against the best Sharpe you'd expect by luck
+  after trying as many variants as the research log shows for this set of tickers.
+- Walk-forward counts every combination in its grid as a variant tried.
+
+## The stage 0 gate
+
+From the plan: *the harness reproduces buy-and-hold exactly, and a test suite runs on every
+push.*
+
+- `tests/test_engine.py` checks engine buy-and-hold against a closed-form calculation, with
+  and without costs, on one and several tickers, from several start dates.
+- `trader selfcheck` runs the same check on real downloaded data.
+- GitHub Actions runs lint, formatting, type checks and the tests (with a 90% coverage floor)
+  on every push and pull request, on Python 3.11 to 3.13 plus the oldest supported pandas.
+- A second workflow downloads real prices every weekday evening, runs `selfcheck`, the example
+  strategy and a walk-forward, and posts the scorecards on the run's summary page.
+
+## Next: stage 1
+
+A slow, published rule (trend following or momentum on a handful of broad ETFs) tested
+walk-forward. To move on it has to beat buy-and-hold on drawdown or risk-adjusted return,
+out-of-sample, **at double costs**, with settings that stay stable from window to window.
+
+## Development
+
+```bash
+pip install -e ".[dev]"
+ruff check . && ruff format --check . && mypy src && pytest --cov
+```

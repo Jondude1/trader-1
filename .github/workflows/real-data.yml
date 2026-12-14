@@ -1,0 +1,59 @@
+name: Real-data backtest
+
+# Downloads real daily prices and runs the gate check and the example strategy.
+# It never touches the locked test period and never writes to the research log.
+on:
+  schedule:
+    - cron: "30 22 * * 1-5" # after the US close, weekdays
+  workflow_dispatch:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[yahoo]"
+      - name: Download prices (Yahoo, falling back to Stooq)
+        id: fetch
+        run: |
+          if trader fetch SPY TLT GLD --source yahoo; then
+            echo "source=yahoo" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Yahoo download failed, trying Stooq"
+            trader fetch SPY TLT GLD --source stooq
+            echo "source=stooq" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Gate check on real data
+        run: trader selfcheck --tickers SPY TLT GLD --source ${{ steps.fetch.outputs.source }}
+      - name: Example backtest and walk-forward
+        run: |
+          src=${{ steps.fetch.outputs.source }}
+          {
+            echo '## Real-data backtest'
+            echo "Prices from $src."
+            echo '```'
+            trader backtest --tickers SPY --source "$src" --strategy sma_trend --no-log --out runs/spy
+            echo
+            trader backtest --tickers SPY TLT GLD --source "$src" --strategy sma_trend --no-log --out runs/mix
+            echo
+            trader walkforward --tickers SPY --source "$src" --strategy sma_trend \
+              --grid lookback=100,150,200,250 --no-log --out runs/wf
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: backtest-results
+          path: runs/
+          retention-days: 30
