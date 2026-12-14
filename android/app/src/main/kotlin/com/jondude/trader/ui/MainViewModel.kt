@@ -7,6 +7,7 @@ import com.jondude.trader.TraderApp
 import com.jondude.trader.core.Health
 import com.jondude.trader.core.LogSummary
 import com.jondude.trader.core.PaperActResponse
+import com.jondude.trader.core.PaperScorecard
 import com.jondude.trader.core.PaperSnapshot
 import com.jondude.trader.core.PaperTrade
 import com.jondude.trader.core.Run
@@ -41,6 +42,8 @@ data class LiveLogState(val log: LogSummary? = null, val loading: Boolean = fals
 data class PaperState(
     val snapshot: PaperSnapshot? = null,
     val trades: List<PaperTrade> = emptyList(),
+    /** The v3 race scorecard; null when Nexus couldn't provide one — the tab just omits it. */
+    val scorecard: PaperScorecard? = null,
     val loading: Boolean = false,
     val loaded: Boolean = false,
     val depositInFlight: Boolean = false,
@@ -238,12 +241,23 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         _paper.update { it.copy(loading = true, error = null) }
         viewModelScope.launch {
             try {
-                val (snapshot, trades) = withContext(Dispatchers.IO) {
+                val (snapshot, trades, scorecard) = withContext(Dispatchers.IO) {
                     val client = c.nexus()
-                    client.paper() to client.paperTrades()
+                    // The scorecard is decoration: if it fails, the tab renders without it.
+                    Triple(
+                        client.paper(),
+                        client.paperTrades(),
+                        runCatching { client.paperScorecard() }.getOrNull(),
+                    )
                 }
                 _paper.update {
-                    it.copy(snapshot = snapshot, trades = trades, loading = false, loaded = true)
+                    it.copy(
+                        snapshot = snapshot,
+                        trades = trades,
+                        scorecard = scorecard ?: it.scorecard,
+                        loading = false,
+                        loaded = true,
+                    )
                 }
             } catch (e: TraderException) {
                 _paper.update { it.copy(loading = false, error = e.message) }
@@ -283,10 +297,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 val trades = runCatching {
                     withContext(Dispatchers.IO) { c.nexus().paperTrades() }
                 }.getOrDefault(_paper.value.trades)
+                val scorecard = runCatching {
+                    withContext(Dispatchers.IO) { c.nexus().paperScorecard() }
+                }.getOrNull()
                 _paper.update {
                     it.copy(
                         snapshot = response.snapshot,
                         trades = trades,
+                        scorecard = scorecard ?: it.scorecard,
                         acting = false,
                         loaded = true,
                         lastAct = response,

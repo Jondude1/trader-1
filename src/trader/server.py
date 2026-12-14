@@ -13,6 +13,7 @@ Endpoints (all JSON):
   :class:`trader.service.RunRequest` for the fields)
 * ``GET  /api/v1/paper``       the paper account Hermes manages, at live prices
 * ``GET  /api/v1/paper/trades``  the paper account's trade log, newest first
+* ``GET  /api/v1/paper/scorecard``  the Playbook v3 race: real vs shadow vs SPY
 * ``POST /api/v1/paper/deposit`` add fake money ($50 or $100) to the paper account
 * ``POST /api/v1/paper/act``   run one Hermes decision session right now
 
@@ -151,6 +152,7 @@ class TraderAPI:
             ("POST", "/api/v1/runs"): lambda b, _q: self.run(b),
             ("GET", "/api/v1/paper"): lambda _b, _q: self.paper_snapshot(),
             ("GET", "/api/v1/paper/trades"): lambda _b, q: self.paper_trades(q),
+            ("GET", "/api/v1/paper/scorecard"): lambda _b, _q: self.paper_scorecard(),
             ("POST", "/api/v1/paper/deposit"): lambda b, _q: self.paper_deposit(b),
             ("POST", "/api/v1/paper/act"): lambda _b, _q: self.paper_act(),
         }
@@ -215,8 +217,23 @@ class TraderAPI:
             raise RequestError("the request body is not valid JSON") from None
         if not isinstance(data, dict):
             raise RequestError("the request body must be a JSON object")
+        # The race starts from the value *before* this deposit lands, and
+        # the deposit itself is then mirrored into both rival lines.
+        quotes = self._paper_quotes()
+        before = self.paper.snapshot(quotes)
         self.paper.deposit(data.get("amount"))
+        self.paper.ensure_race(float(before["total_value"]), quotes.get("SPY"), self.now_fn())
+        self.paper.mirror_deposit(float(data["amount"]), quotes.get("SPY"))
         return self.paper_snapshot()
+
+    def paper_scorecard(self) -> dict[str, Any]:
+        quotes = self._paper_quotes()
+        extra = [t for t in self.paper.shadow().held_tickers() if t not in quotes]
+        if extra:
+            quotes.update(prices_from_details(self.quote_details(extra)))
+        before = self.paper.snapshot(quotes)
+        self.paper.ensure_race(float(before["total_value"]), quotes.get("SPY"), self.now_fn())
+        return self.paper.scorecard(quotes)
 
     def paper_act(self) -> dict[str, Any]:
         with self.lock:

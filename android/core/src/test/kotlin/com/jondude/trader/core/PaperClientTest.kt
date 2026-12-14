@@ -135,6 +135,44 @@ class PaperClientTest {
         assertEquals(300_000, http.lastPostTimeoutMs)
     }
 
+    @Test fun `scorecard parses the three race lines`() {
+        val scorecardJson = """
+            {
+              "race_start_date": "2026-12-14",
+              "trading_days": 3,
+              "window_days": 60,
+              "real": {"value": 155.04, "return_pct": 0.0336},
+              "shadow": {"value": 150.10, "return_pct": 0.0007},
+              "spy_hold": {"value": 152.00, "return_pct": 0.0133}
+            }
+        """.trimIndent()
+        val http = RoutingHttp(mapOf("/api/v1/paper/scorecard" to HttpResponse(200, scorecardJson)))
+        val card = client(http).paperScorecard()
+        assertEquals("2026-12-14", card.raceStartDate)
+        assertEquals(3, card.tradingDays)
+        assertEquals(60, card.windowDays)
+        assertEquals(155.04, card.real.value, 1e-9)
+        assertEquals(0.0336, card.real.returnPct, 1e-9)
+        assertEquals(150.10, card.shadow.value, 1e-9)
+        assertEquals(152.00, card.spyHold.value, 1e-9)
+        assertEquals(0.0133, card.spyHold.returnPct, 1e-9)
+    }
+
+    @Test fun `scorecard before the race starts parses with a null date`() {
+        val scorecardJson = """
+            {
+              "race_start_date": null, "trading_days": 0, "window_days": 60,
+              "real": {"value": 0, "return_pct": 0},
+              "shadow": {"value": 0, "return_pct": 0},
+              "spy_hold": {"value": 0, "return_pct": 0}
+            }
+        """.trimIndent()
+        val http = RoutingHttp(mapOf("/api/v1/paper/scorecard" to HttpResponse(200, scorecardJson)))
+        val card = client(http).paperScorecard()
+        assertNull(card.raceStartDate)
+        assertEquals(0, card.tradingDays)
+    }
+
     @Test fun `paper money and share formatting`() {
         assertEquals("$155.04", Format.moneyExact(155.04))
         assertEquals("$1,234.50", Format.moneyExact(1234.5))

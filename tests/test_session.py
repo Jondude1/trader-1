@@ -212,9 +212,9 @@ def test_session_buys_a_qualified_candidate_at_the_code_size(tmp_path):
     assert trade["amount"] == 25.0
     assert trade["shares"] == 0.05
     position = account.state()["positions"]["SPY"]
-    assert position["entry_price"] == 500.0
+    assert position["entry_price"] == 500.25  # the quote plus 5bp of slippage (v3)
     assert position["stop_price"] == 495.0  # the VWAP at entry
-    assert position["risk_per_share"] == 5.0
+    assert position["risk_per_share"] == 5.25  # measured from the slipped fill, not the quote
     assert account.state()["cash"] == 75.0
     record = account.state()["last_session"]
     assert record["qualified"] == ["SPY"]
@@ -271,7 +271,7 @@ def test_session_sells_stay_free_of_the_gates(tmp_path):
     out = session(account, FakeHermes(reply(sell("SPY", 0.1), sell("SPY", 5))))
     (trade,) = out["executed"]
     assert trade["shares"] == 0.1
-    assert trade["amount"] == 50.0
+    assert trade["amount"] == 49.98  # sold at 499.75: the quote minus 5bp of slippage (v3)
     assert account.state()["positions"]["SPY"]["shares"] == pytest.approx(0.1)
     assert "only" in out["note"]  # the oversell was skipped with its reason
 
@@ -287,7 +287,8 @@ def test_session_exits_spy_for_the_days_qualified_mover(tmp_path):
     assert "SPY" not in positions
     # NVDA risk per share is $10 (200 over a 190 VWAP): 1% of $100 buys 0.1.
     assert positions["NVDA"]["shares"] == pytest.approx(0.1)
-    assert account.state()["cash"] == pytest.approx(80.0)
+    # The SPY sale filled at 499.75 (5bp slippage), so $0.05 stayed with the house.
+    assert account.state()["cash"] == pytest.approx(79.95)
 
 
 # ------------------------------------------------------------------ sizing

@@ -38,6 +38,9 @@ SESSION_MINUTES = 390.0
 #: A fetch of intraday bars for one ticker; None when unavailable.
 BarsFn = Callable[[str], "pd.DataFrame | None"]
 
+#: Whether a ticker reports earnings on a given Eastern date.
+EarningsFn = Callable[[str, date], bool]
+
 
 def default_cache_path() -> Path:
     return Path(os.environ.get("TRADER_SIGNALS_CACHE", "paper/signals_cache.json"))
@@ -78,6 +81,64 @@ def fetch_history_30m(ticker: str) -> pd.DataFrame | None:  # pragma: no cover -
     except Exception:
         return None
     return _normalize(raw, None)
+
+
+def _as_date(value: Any) -> date | None:
+    """One calendar value as a date; None when it cannot be read as one."""
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    if isinstance(value, str):
+        try:
+            return date.fromisoformat(value[:10])
+        except ValueError:
+            return None
+    as_date = getattr(value, "date", None)  # pandas Timestamps land here
+    if callable(as_date):
+        try:
+            out = as_date()
+        except Exception:
+            return None
+        return out if isinstance(out, date) else None
+    return None
+
+
+def _earnings_dates(calendar: Any) -> list[date]:
+    """The earnings dates out of a yfinance calendar, in either of its shapes.
+
+    Newer yfinance returns a dict like ``{"Earnings Date": [date, ...]}``;
+    older versions return a DataFrame indexed by field name. Anything
+    unreadable yields no dates — the veto fails open, never crashes.
+    """
+    values: list[Any] = []
+    if isinstance(calendar, Mapping):
+        for key in ("Earnings Date", "earningsDate", "earnings_date"):
+            if key in calendar:
+                raw = calendar[key]
+                values = list(raw) if isinstance(raw, list | tuple) else [raw]
+                break
+    elif hasattr(calendar, "index") and hasattr(calendar, "loc"):
+        try:
+            if "Earnings Date" in calendar.index:
+                values = list(calendar.loc["Earnings Date"])
+        except Exception:
+            values = []
+    flat: list[Any] = []
+    for value in values:  # the DataFrame shape nests the list inside a cell
+        flat.extend(value) if isinstance(value, list | tuple) else flat.append(value)
+    return [d for d in (_as_date(v) for v in flat) if d is not None]
+
+
+def fetch_earnings_today(ticker: str, day: date) -> bool:  # pragma: no cover - needs network
+    """True when the ticker's earnings date is ``day``. Fails open (False)."""
+    import yfinance as yf
+
+    try:
+        calendar = yf.Ticker(ticker).calendar
+    except Exception:
+        return False
+    return day in _earnings_dates(calendar)
 
 
 def compute_vwap(bars: pd.DataFrame | None) -> float | None:
@@ -190,16 +251,45 @@ class BandCache:
         """``{"bands": {"9:30": fraction, ...}, "avg_daily_volume": float|None}``."""
         data = self._read()
         entry = data.get(ticker, {}).get(day.isoformat())
-        if entry is None:
+        if entry is None or "bands" not in entry:
             history = history_fn(ticker)
             bands = compute_noise_bands(history, exclude=day)
-            entry = {
-                "bands": {f"{h}:{m:02d}": round(v, 6) for (h, m), v in sorted(bands.items())},
-                "avg_daily_volume": avg_daily_volume(history, exclude=day),
-            }
-            data.setdefault(ticker, {})[day.isoformat()] = entry
+            merged = dict(entry or {})
+            merged.update(
+                bands={f"{h}:{m:02d}": round(v, 6) for (h, m), v in sorted(bands.items())},
+                avg_daily_volume=avg_daily_volume(history, exclude=day),
+            )
+            data.setdefault(ticker, {})[day.isoformat()] = merged
             self._write()
+            entry = merged
         return dict(entry)
+
+    def earnings_today(
+        self,
+        ticker: str,
+        day: date,
+        earnings_fn: EarningsFn = fetch_earnings_today,
+    ) -> bool:
+        """Whether the ticker reports earnings on ``day``, cached per day.
+
+        Shares the bands' once-per-ticker-per-day discipline and their
+        file. A failing fetch reads as no earnings (the veto fails open)
+        and is cached like any other answer.
+        """
+        data = self._read()
+        entry = data.get(ticker, {}).get(day.isoformat())
+        if entry is not None and "earnings_today" in entry:
+            return bool(entry["earnings_today"])
+        try:
+            value = bool(earnings_fn(ticker, day))
+        except Exception:
+            value = False
+        if entry is None:
+            entry = {}
+            data.setdefault(ticker, {})[day.isoformat()] = entry
+        entry["earnings_today"] = value
+        self._write()
+        return value
 
 
 def slot_for(now: datetime) -> tuple[int, int]:
@@ -227,6 +317,7 @@ def _blank(ticker: str) -> dict[str, Any]:
         "rs_rank": None,
         "rvol": None,
         "band_pct": None,
+        "earnings_today": False,
     }
 
 
@@ -236,6 +327,7 @@ def build_signals(
     *,
     today_fn: BarsFn = fetch_today_bars,
     history_fn: BarsFn = fetch_history_30m,
+    earnings_fn: EarningsFn = fetch_earnings_today,
     cache: BandCache | None = None,
 ) -> dict[str, dict[str, Any]]:
     """One signal snapshot per ticker: price, VWAP, band, RS rank, RVOL.
@@ -280,6 +372,10 @@ def build_signals(
             avg_volume = entry.get("avg_daily_volume")
             if avg_volume and elapsed > 0:
                 sig["rvol"] = volume_today / (float(avg_volume) * elapsed)
+            try:
+                sig["earnings_today"] = cache.earnings_today(ticker, now.date(), earnings_fn)
+            except Exception:
+                sig["earnings_today"] = False
         signals[ticker] = sig
     spy = signals.get("SPY")
     spy_ret = spy.get("ret_from_open") if spy else None
@@ -295,6 +391,35 @@ def build_signals(
     return signals
 
 
+def _gate_passes(sig: Mapping[str, Any]) -> bool:
+    """Every entry gate except the earnings veto, on one signal snapshot."""
+    price, vwap = sig.get("price"), sig.get("vwap")
+    day_open, band = sig.get("day_open"), sig.get("band_pct")
+    rank, rvol = sig.get("rs_rank"), sig.get("rvol")
+    if price is None or vwap is None or day_open is None:
+        return False
+    if band is None or rank is None or rvol is None:
+        return False
+    if not (math.isfinite(price) and math.isfinite(vwap) and float(day_open) > 0):
+        return False
+    above_band = price > float(day_open) * (1.0 + float(band))
+    return bool(above_band and price > vwap and rank <= 3 and rvol >= 1.0)
+
+
+def _candidate(sig: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        "ticker": sig["ticker"],
+        "price": sig.get("price"),
+        "vwap": sig.get("vwap"),
+        "day_open": sig.get("day_open"),
+        "band_pct": sig.get("band_pct"),
+        "ret_from_open": sig.get("ret_from_open"),
+        "rs": sig.get("rs"),
+        "rs_rank": sig.get("rs_rank"),
+        "rvol": sig.get("rvol"),
+    }
+
+
 def qualified_candidates(
     signals: Mapping[str, Mapping[str, Any]],
     now: datetime,
@@ -305,35 +430,37 @@ def qualified_candidates(
     *and* above its session VWAP, rank in the universe's top three by
     relative strength, and be trading at at least its usual pace (RVOL
     ≥ 1). Entries exist only between 10:00 and the 15:55 flatten, on
-    weekdays. Anything missing a number is not qualified.
+    weekdays. Anything missing a number is not qualified — and neither is
+    a ticker reporting earnings today (Playbook v3): an earnings print is
+    a coin flip, not momentum.
     """
     now = now.astimezone(ET)
     if now.weekday() >= 5 or not (ENTRY_START <= now.time() < ENTRY_END):
         return []
-    out: list[dict[str, Any]] = []
-    for sig in signals.values():
-        price, vwap = sig.get("price"), sig.get("vwap")
-        day_open, band = sig.get("day_open"), sig.get("band_pct")
-        rank, rvol = sig.get("rs_rank"), sig.get("rvol")
-        if price is None or vwap is None or day_open is None:
-            continue
-        if band is None or rank is None or rvol is None:
-            continue
-        if not (math.isfinite(price) and math.isfinite(vwap) and float(day_open) > 0):
-            continue
-        above_band = price > float(day_open) * (1.0 + float(band))
-        if above_band and price > vwap and rank <= 3 and rvol >= 1.0:
-            out.append(
-                {
-                    "ticker": sig["ticker"],
-                    "price": price,
-                    "vwap": vwap,
-                    "day_open": day_open,
-                    "band_pct": band,
-                    "ret_from_open": sig.get("ret_from_open"),
-                    "rs": sig.get("rs"),
-                    "rs_rank": rank,
-                    "rvol": rvol,
-                }
-            )
+    out = [
+        _candidate(sig)
+        for sig in signals.values()
+        if _gate_passes(sig) and not sig.get("earnings_today")
+    ]
+    return sorted(out, key=lambda c: int(c["rs_rank"]))
+
+
+def vetoed_candidates(
+    signals: Mapping[str, Mapping[str, Any]],
+    now: datetime,
+) -> list[dict[str, Any]]:
+    """Would-be candidates blocked only by the earnings veto, strongest first.
+
+    These pass every gate in :func:`qualified_candidates` except that the
+    ticker reports earnings today, so the session record can name exactly
+    what the veto cost the day.
+    """
+    now = now.astimezone(ET)
+    if now.weekday() >= 5 or not (ENTRY_START <= now.time() < ENTRY_END):
+        return []
+    out = [
+        _candidate(sig)
+        for sig in signals.values()
+        if _gate_passes(sig) and sig.get("earnings_today")
+    ]
     return sorted(out, key=lambda c: int(c["rs_rank"]))

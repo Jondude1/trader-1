@@ -178,6 +178,7 @@ def build(tmp_path, now: datetime = NOW) -> dict[str, dict[str, float | int | No
         now,
         today_fn=lambda t: todays.get(t),
         history_fn=lambda t: _history(),
+        earnings_fn=lambda t, d: False,
         cache=sig.BandCache(tmp_path / "cache.json"),
     )
 
@@ -209,6 +210,7 @@ def test_build_signals_missing_bars_drop_the_ticker(tmp_path) -> None:
         NOW,
         today_fn=lambda t: None,
         history_fn=lambda t: _history(),
+        earnings_fn=lambda t, d: False,
         cache=sig.BandCache(tmp_path / "cache.json"),
     )
     assert out["SPY"]["price"] is None
@@ -302,3 +304,81 @@ def test_qualification_returns_candidates_in_rank_order() -> None:
         signal["ticker"] = ticker
     out = sig.qualified_candidates(signals_in, NOW)
     assert [c["ticker"] for c in out] == ["BBB", "CCC", "AAA"]
+
+
+# --------------------------------------------------------- earnings veto (v3)
+
+
+def test_earnings_today_vetoes_an_otherwise_clean_setup() -> None:
+    signal = qualified_base(earnings_today=True)
+    assert gate(signal) == []
+    vetoed = sig.vetoed_candidates({"XYZ": signal}, NOW)
+    assert [c["ticker"] for c in vetoed] == ["XYZ"]
+
+
+def test_no_earnings_means_no_veto() -> None:
+    signal = qualified_base(earnings_today=False)
+    assert gate(signal) == ["XYZ"]
+    assert sig.vetoed_candidates({"XYZ": signal}, NOW) == []
+
+
+def test_a_failing_gate_is_not_blamed_on_the_veto() -> None:
+    # Weak volume already disqualifies the ticker; the veto list stays empty.
+    signal = qualified_base(earnings_today=True, rvol=0.5)
+    assert sig.vetoed_candidates({"XYZ": signal}, NOW) == []
+
+
+def test_earnings_dates_reads_both_calendar_shapes() -> None:
+    as_dict = {"Earnings Date": [date(2026, 12, 14), date(2026, 12, 21)]}
+    assert sig._earnings_dates(as_dict) == [date(2026, 12, 14), date(2026, 12, 21)]
+    frame = pd.DataFrame(
+        {0: [[datetime(2026, 12, 14, 7, 0)]], 1: [None]},
+        index=["Earnings Date"],
+    )
+    assert sig._earnings_dates(frame) == [date(2026, 12, 14)]
+    assert sig._earnings_dates(None) == []
+    assert sig._earnings_dates({"Something Else": [date(2026, 12, 14)]}) == []
+    assert sig._earnings_dates({"Earnings Date": ["not a date"]}) == []
+
+
+def test_earnings_cache_checks_once_per_ticker_per_day(tmp_path) -> None:
+    cache = sig.BandCache(tmp_path / "cache.json")
+    calls: list[str] = []
+
+    def earnings_fn(ticker: str, day: date) -> bool:
+        calls.append(ticker)
+        return ticker == "NVDA"
+
+    assert cache.earnings_today("NVDA", MON, earnings_fn) is True
+    assert cache.earnings_today("NVDA", MON, earnings_fn) is True
+    assert calls == ["NVDA"]  # the second read came from the cache
+    assert cache.earnings_today("NVDA", TUE, earnings_fn) is True  # a new day rechecks
+    assert calls == ["NVDA", "NVDA"]
+    # ...and the bands sharing the file still compute and merge cleanly.
+    entry = cache.get("NVDA", MON, lambda t: history_30m([(date(2026, 12, 11), 100.0, 101.0)]))
+    assert entry["earnings_today"] is True
+    assert entry["bands"]["10:00"] == pytest.approx(0.01)
+
+
+def test_earnings_fetch_failure_fails_open(tmp_path) -> None:
+    cache = sig.BandCache(tmp_path / "cache.json")
+
+    def down(ticker: str, day: date) -> bool:
+        raise OSError("no calendar")
+
+    assert cache.earnings_today("NVDA", MON, down) is False
+
+
+def test_build_signals_marks_earnings_from_the_fetch(tmp_path) -> None:
+    todays = {"NVDA": today_bars(MON, 100.0, 104.0, 20_000.0)}
+    out = sig.build_signals(
+        ["NVDA"],
+        NOW,
+        today_fn=lambda t: todays.get(t),
+        history_fn=lambda t: _history(),
+        earnings_fn=lambda t, d: t == "NVDA",
+        cache=sig.BandCache(tmp_path / "cache.json"),
+    )
+    assert out["NVDA"]["earnings_today"] is True
+    assert sig.qualified_candidates(out, NOW) == []
+    assert [c["ticker"] for c in sig.vetoed_candidates(out, NOW)] == ["NVDA"]

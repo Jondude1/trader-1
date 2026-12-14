@@ -5,12 +5,19 @@ the phone app, and Hermes (the house AI on Athena) day-trades it at live
 prices — a session every half hour while the market is open, and whenever
 Jon taps "act now". There is no broker anywhere in this module and no real order can ever
 be placed: a "trade" is just an entry in a JSON file, filled at the current
-quote.
+quote less the slippage in :func:`fill_price`.
 
 State lives in one JSON file so two processes can share it: the API server
 (``trader serve``) and the session loop (``trader paper loop``). Every read
 and write happens under an flock on a sibling lock file, and writes are
 atomic (temp file + rename), so the two never interleave or tear the file.
+
+Playbook v3 keeps a second book in the same file, under the ``shadow``
+key: a signals-only twin of the account that trades the same gates with no
+Hermes involved, plus a SPY buy-and-hold line, so the three can be scored
+against each other over a 60-trading-day race (see :meth:`scorecard`).
+A :class:`PaperAccount` with ``section="shadow"`` reads and writes that
+book through exactly the same code as the real one.
 """
 
 from __future__ import annotations
@@ -55,6 +62,35 @@ WATCHLIST: list[str] = [
 #: The only deposits the app offers: fake money, $50 or $100 at a time.
 DEPOSIT_AMOUNTS = (50.0, 100.0)
 
+#: Trading days in the Playbook v3 three-way race (see :meth:`PaperAccount.scorecard`).
+RACE_WINDOW_DAYS = 60
+
+
+def slippage_bps() -> float:
+    """The fill cost in basis points per side, from ``TRADER_SLIPPAGE_BPS``.
+
+    Defaults to 5bp; 0 disables slippage entirely. A malformed value
+    falls back to the default rather than breaking trading.
+    """
+    try:
+        return float(os.environ.get("TRADER_SLIPPAGE_BPS", "5"))
+    except ValueError:
+        return 5.0
+
+
+def fill_price(action: str, quote: float) -> float:
+    """The effective fill price for a quote: worse than the quote by the cost.
+
+    Buys pay ``quote * (1 + c)`` and sells receive ``quote * (1 - c)``,
+    with ``c`` the slippage fraction. Decisions are always evaluated
+    against the quote; only the fill moves.
+    """
+    cost = slippage_bps() / 10_000.0
+    if cost == 0.0:
+        return quote
+    return quote * (1.0 + cost) if action == "buy" else quote * (1.0 - cost)
+
+
 _FALLBACK_LOCK = threading.Lock()
 
 
@@ -95,10 +131,21 @@ def _round_shares(value: float) -> float:
 
 
 class PaperAccount:
-    """One paper account in one JSON file, safe across processes."""
+    """One paper account in one JSON file, safe across processes.
 
-    def __init__(self, path: str | Path | None = None) -> None:
+    With ``section=None`` (the default) the account is the file's
+    top-level book — Jon's real paper account. With ``section="shadow"``
+    it is the book stored under that key of the same file: the Playbook
+    v3 signals-only twin, sharing the file and its lock but nothing else.
+    """
+
+    def __init__(self, path: str | Path | None = None, *, section: str | None = None) -> None:
         self.path = Path(path) if path is not None else default_state_path()
+        self.section = section
+
+    def shadow(self) -> PaperAccount:
+        """The signals-only twin book that lives in the same state file."""
+        return PaperAccount(self.path, section="shadow")
 
     # -- file handling ----------------------------------------------------
 
@@ -117,24 +164,37 @@ class PaperAccount:
             fcntl.flock(fd, fcntl.LOCK_UN)
             os.close(fd)
 
-    def _load(self) -> dict[str, Any]:
+    def _load_file(self) -> dict[str, Any]:
+        """The whole state file as stored; {} when it cannot be read."""
         try:
-            state = json.loads(self.path.read_text())
+            data = json.loads(self.path.read_text())
         except (OSError, json.JSONDecodeError):
-            return _seed()
-        if not isinstance(state, dict) or "cash" not in state:
-            return _seed()
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def _load(self) -> dict[str, Any]:
+        raw = self._load_file()
+        if self.section is None:
+            book: Any = raw if "cash" in raw else {}
+        else:
+            sub = raw.get(self.section)
+            book = sub if isinstance(sub, dict) and "cash" in sub else {}
         seed = _seed()
-        seed.update(state)
+        seed.update(book)
         risk = dict(_RISK_SEED)
-        if isinstance(state.get("risk"), dict):
-            risk.update(state["risk"])
+        if isinstance(book.get("risk"), dict):
+            risk.update(book["risk"])
         seed["risk"] = risk
         return seed
 
     def _save(self, state: Mapping[str, Any]) -> None:
+        if self.section is None:
+            payload: dict[str, Any] = dict(state)
+        else:
+            payload = self._load_file()
+            payload[self.section] = dict(state)
         tmp = self.path.with_name(f".{self.path.name}.{uuid.uuid4().hex}.tmp")
-        tmp.write_text(json.dumps(state, indent=1, allow_nan=False) + "\n")
+        tmp.write_text(json.dumps(payload, indent=1, allow_nan=False) + "\n")
         os.replace(tmp, self.path)
 
     def state(self) -> dict[str, Any]:
@@ -294,12 +354,14 @@ class PaperAccount:
         *,
         qualified: list[str] | None = None,
         code_exits: list[dict[str, Any]] | None = None,
+        vetoed: list[str] | None = None,
     ) -> dict[str, Any]:
         """Remember the newest session for the app's account screen.
 
         The stored record also keeps which tickers the system's gates
-        qualified and which code exits fired; the app contract only ever
-        sees ``{at, note, trades_made}``, which is what this returns and
+        qualified, which would-be candidates the earnings veto blocked,
+        and which code exits fired; the app contract only ever sees
+        ``{at, note, trades_made}``, which is what this returns and
         what :meth:`snapshot` projects.
         """
         session: dict[str, Any] = {
@@ -309,6 +371,8 @@ class PaperAccount:
         }
         if qualified is not None:
             session["qualified"] = list(qualified)
+        if vetoed is not None:
+            session["vetoed"] = list(vetoed)
         if code_exits is not None:
             session["code_exits"] = [dict(e) for e in code_exits]
         with self._locked():
@@ -418,6 +482,128 @@ class PaperAccount:
     def positions_detail(self) -> dict[str, dict[str, Any]]:
         """The raw positions, entry metadata and all, as stored."""
         return {t: dict(p) for t, p in self.state()["positions"].items()}
+
+    # -- the Playbook v3 race: real vs signals-only vs SPY buy-and-hold -----
+
+    def race_state(self) -> dict[str, Any] | None:
+        """The race bookkeeping, or None when the race has not started."""
+        race = self.state().get("race")
+        return dict(race) if isinstance(race, dict) and race.get("start_date") else None
+
+    def ensure_race(self, start_value: float, spy_price: float | None, now: datetime) -> bool:
+        """Start the three-way race, flat, from the real account's value.
+
+        The shadow book is seeded with ``start_value`` in cash and the SPY
+        line buys ``start_value`` worth of SPY at ``spy_price``, so all
+        three lines start from the same number on the same day. Runs at
+        most once; without a usable SPY price the start is deferred to
+        the next run rather than faked. Returns True when it started.
+        """
+        if spy_price is None or not math.isfinite(spy_price) or spy_price <= 0:
+            return False
+        if not math.isfinite(start_value) or start_value < 0:
+            return False
+        with self._locked():
+            state = self._load()
+            race = state.get("race")
+            if isinstance(race, dict) and race.get("start_date"):
+                return False
+            shadow = _seed()
+            shadow["cash"] = round(start_value, 2)
+            shadow["deposits_total"] = round(start_value, 2)
+            state["shadow"] = shadow
+            state["race"] = {
+                "start_date": now.astimezone(ET).date().isoformat(),
+                "start_value": round(start_value, 2),
+                "deposits": 0.0,  # deposits mirrored in since the start
+                "spy_shares": round(start_value / spy_price, 6),
+                "spy_cost": round(start_value, 2),
+                "session_days": [],
+            }
+            self._save(state)
+            return True
+
+    def mirror_deposit(self, amount: float, spy_price: float | None) -> None:
+        """Mirror a real deposit into the shadow book and the SPY line.
+
+        The shadow gets the same virtual cash; the SPY line buys the
+        same dollars of SPY at the day's price. A no-op before the race
+        starts (that deposit is inside the race's starting value).
+        """
+        with self._locked():
+            state = self._load()
+            race = state.get("race")
+            if not isinstance(race, dict) or not race.get("start_date"):
+                return
+            shadow = state.get("shadow")
+            if not isinstance(shadow, dict) or "cash" not in shadow:
+                shadow = _seed()
+            shadow["cash"] = round(float(shadow["cash"]) + amount, 2)
+            shadow["deposits_total"] = round(float(shadow["deposits_total"]) + amount, 2)
+            state["shadow"] = shadow
+            race["deposits"] = round(float(race.get("deposits") or 0.0) + amount, 2)
+            if spy_price is not None and math.isfinite(spy_price) and spy_price > 0:
+                race["spy_shares"] = round(
+                    float(race.get("spy_shares") or 0.0) + amount / spy_price, 6
+                )
+                race["spy_cost"] = round(float(race.get("spy_cost") or 0.0) + amount, 2)
+            self._save(state)
+
+    def note_race_day(self, now: datetime) -> None:
+        """Count ``now``'s Eastern date as a race session day, once."""
+        day = now.astimezone(ET).date().isoformat()
+        with self._locked():
+            state = self._load()
+            race = state.get("race")
+            if not isinstance(race, dict) or not race.get("start_date"):
+                return
+            days = race.setdefault("session_days", [])
+            if day not in days:
+                days.append(day)
+                self._save(state)
+
+    def scorecard(self, quotes: Mapping[str, float]) -> dict[str, Any]:
+        """The race as it stands: three lines, one starting line, % returns.
+
+        Every line's return is measured against the same denominator —
+        the starting value plus every deposit mirrored in since — so a
+        deposit lifts all three lines' bases equally and the race stays
+        fair. Before the race starts the lines read zero.
+        """
+        race = self.race_state()
+        if race is None:
+            empty = {"value": 0.0, "return_pct": 0.0}
+            return {
+                "race_start_date": None,
+                "trading_days": 0,
+                "window_days": RACE_WINDOW_DAYS,
+                "real": dict(empty),
+                "shadow": dict(empty),
+                "spy_hold": dict(empty),
+            }
+        base = float(race["start_value"]) + float(race.get("deposits") or 0.0)
+        real_value = float(self.snapshot(quotes)["total_value"])
+        shadow_value = float(self.shadow().snapshot(quotes)["total_value"])
+        spy_price = quotes.get("SPY")
+        if spy_price is not None:
+            spy_value = float(race.get("spy_shares") or 0.0) * float(spy_price)
+        else:  # no live SPY price: the line sits at what was paid for it
+            spy_value = float(race.get("spy_cost") or 0.0)
+
+        def line(value: float) -> dict[str, Any]:
+            return {
+                "value": round(value, 2),
+                "return_pct": round(value / base - 1.0, 4) if base > 0 else 0.0,
+            }
+
+        return {
+            "race_start_date": race["start_date"],
+            "trading_days": len(race.get("session_days") or []),
+            "window_days": RACE_WINDOW_DAYS,
+            "real": line(real_value),
+            "shadow": line(shadow_value),
+            "spy_hold": line(spy_value),
+        }
 
     # -- reads --------------------------------------------------------------
 

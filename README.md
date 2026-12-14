@@ -71,6 +71,7 @@ example of the output, not evidence of an edge.
 | `trader export --out results/latest.json` | Run the published examples in `research/dashboard.json` and write the results file the phone app reads. Not logged. |
 | `trader serve [--host 127.0.0.1] [--port 8770]` | Serve backtests to the phone app (JSON API). App runs are logged like any other. |
 | `trader paper status` | Print the paper account (fake money, Playbook v2 trading) at live prices. |
+| `trader paper scorecard` | Print the Playbook v3 race: Hermes vs the signals-only shadow vs SPY buy-and-hold. |
 | `trader paper session` | Run one Playbook v2 session on the paper account now. |
 | `trader paper flatten` | Sell every paper position now — the 15:55 close-out, run by hand. |
 | `trader paper loop` | Run paper sessions every 30 minutes while the market is open (9:30–16:00 ET), Mon–Fri, forever; flattens at 15:55. |
@@ -133,7 +134,7 @@ Advanced allows a manual address/token override (port 8770 is added if you leave
 The app's home is a **paper account**: fake money, live market, and a systematic
 day-trading playbook, so Jon can watch what a disciplined system would do with his
 money. There is no broker and no real order anywhere; a trade is an entry in a JSON
-file, filled at the current quote.
+file, filled at the current quote (minus slippage since Playbook v3, below).
 
 Playbook v2 replaced free-form AI trading with code, on the evidence: in the
 exchange-verified Alpha Arena the capital-preservation mode crushed the aggressive
@@ -186,6 +187,44 @@ ranks what the system qualifies.
 - Every session record stores which tickers qualified and which code exits
   fired; the app's session summary still shows just the note and the trade
   count, so breaker and halt state reaches Jon through the note's own words.
+
+### Playbook v3: the guardian, honest fills, and a fair race
+
+v3 keeps the v2 playbook and fixes its four known gaps:
+
+- **The guardian.** Code exits used to be evaluated only at the half-hour
+  sessions, so a stop could sit breached for up to 30 minutes. Now, while
+  the market is open and any position is open, the loop also wakes every
+  **5 minutes** and re-runs the same exit evaluation (stop-loss, VWAP loss,
+  +2R target, 90-minute time stop, and the −3% daily-loss flatten) — code
+  only, no Hermes call, no session record; the exits land in the trade log
+  with their usual mechanical reasons.
+- **Slippage.** Fills used to print at the quote, which flatters every
+  result. Now a buy fills at quote × (1 + c) and a sell at quote × (1 − c)
+  with **c = 5 basis points** per side by default (`TRADER_SLIPPAGE_BPS`
+  overrides it; 0 disables). Decisions are still judged against the quote;
+  the trade log records the worse price actually paid, and average cost and
+  P/L follow from it.
+- **The earnings veto.** A ticker reporting earnings today cannot qualify
+  that day — an earnings print is a coin flip, not momentum. The check is
+  yfinance's calendar, cached per ticker per day alongside the noise bands;
+  a failed fetch fails open (no veto), and the session record names the
+  vetoed tickers next to the qualified ones.
+- **The scorecard.** A 60-trading-day, three-way race, all starting flat
+  from the real account's value on the day the race begins: (1) the real
+  account, Hermes ranking; (2) a **signals-only shadow account** in the
+  same state file that takes the top qualified candidate at every session
+  under identical gates, sizing and exits, with no Hermes at all; and
+  (3) a **SPY buy-and-hold line**. Every deposit is mirrored into the
+  shadow as virtual cash and into the SPY line at that day's price, and
+  every line's return is measured against the same base (the start value
+  plus mirrored deposits), so the race stays fair as money is added. Its
+  point is the question the published hybrid studies ask: does the Hermes
+  layer add anything over the signals alone — and does either beat just
+  holding SPY? `GET /api/v1/paper/scorecard` (or `trader paper scorecard`)
+  reports the day count and the three lines; the app's Paper tab shows
+  them in a Scorecard card when the endpoint answers.
+
 - The account lives in `paper/state.json` (git-ignored), shared between the API service
   and the loop under a file lock. `trader paper status` prints it at live prices;
   `trader paper session` runs one session at the terminal.
