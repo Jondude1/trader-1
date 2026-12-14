@@ -46,6 +46,16 @@ jobs:
           ./gradlew --no-daemon :app:assembleRelease
           mkdir -p ../dist
           cp app/build/outputs/apk/release/app-release.apk "../dist/Trader-1-v1.0.${{ github.run_number }}.apk"
+      - name: Screenshots in the log, for review where artifacts can't be opened
+        if: github.event_name == 'pull_request'
+        run: |
+          for f in app/screenshots/*.png; do
+            echo "::group::$f"
+            echo "SCREENSHOT-BEGIN $(basename "$f")"
+            base64 -w 0 "$f"; echo
+            echo "SCREENSHOT-END"
+            echo "::endgroup::"
+          done
       - name: Screenshots
         if: always()
         uses: actions/upload-artifact@v4

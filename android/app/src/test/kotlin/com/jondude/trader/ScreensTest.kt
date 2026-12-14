@@ -80,7 +80,7 @@ class ScreensTest {
     fun runDetail() {
         show { RunDetailContent(bundle.runs.first(), mine = false, onForget = {}) }
         compose.onNodeWithText("Scorecard").assertExists()
-        compose.onNodeWithText("Double costs").assertExists()
+        compose.onNodeWithText("Ending value").assertExists()
         compose.onRoot().captureRoboImage("screenshots/03-run-detail.png")
     }
 
