@@ -42,6 +42,33 @@ BarsFn = Callable[[str], "pd.DataFrame | None"]
 #: Whether a ticker reports earnings on a given Eastern date.
 EarningsFn = Callable[[str, date], bool]
 
+# -- the Playbook v6 crypto universe ------------------------------------------
+#
+# The crypto challenger trades a market that never closes, on 30-minute
+# bars throughout. Two majors (BTC, ETH) run the champion exits at
+# major-tier cost; the six altcoins run the tight exit rules at alt-tier
+# cost (the tiers live in trader.session). Relative strength is measured
+# against BTC, the anchor, the way the equity books measure it against
+# SPY: an alt must be *beating Bitcoin*, not merely rising.
+
+#: Every ticker the crypto book may trade: two majors, then the altcoins.
+CRYPTO_UNIVERSE: list[str] = [
+    "BTC-USD",
+    "ETH-USD",
+    "SOL-USD",
+    "XRP-USD",
+    "DOGE-USD",
+    "ADA-USD",
+    "AVAX-USD",
+    "LINK-USD",
+]
+
+#: The majors: champion exits, 50bp fills. Everything else is an altcoin.
+CRYPTO_MAJORS: tuple[str, ...] = ("BTC-USD", "ETH-USD")
+
+#: The relative-strength anchor for the crypto book.
+CRYPTO_ANCHOR = "BTC-USD"
+
 
 def default_cache_path() -> Path:
     return Path(os.environ.get("TRADER_SIGNALS_CACHE", "paper/signals_cache.json"))
@@ -79,6 +106,34 @@ def fetch_history_30m(ticker: str) -> pd.DataFrame | None:  # pragma: no cover -
 
     try:
         raw = yf.Ticker(ticker).history(period="1mo", interval="30m", auto_adjust=False)
+    except Exception:
+        return None
+    return _normalize(raw, None)
+
+
+def fetch_crypto_today_bars(ticker: str) -> pd.DataFrame | None:  # pragma: no cover - needs network
+    """The current Eastern day's 30-minute crypto bars; None when unavailable.
+
+    Crypto trades around the clock, so "today" is the Eastern calendar
+    day, midnight to now: five days of 30-minute bars fetched and sliced
+    to that day (the equity book's 5-minute bars stop at 60 days back
+    and, worse, at the close — useless for a 24/7 market).
+    """
+    import yfinance as yf
+
+    try:
+        raw = yf.Ticker(ticker).history(period="5d", interval="30m", auto_adjust=False)
+    except Exception:
+        return None
+    return _normalize(raw, datetime.now(ET).date())
+
+
+def fetch_crypto_history_30m(ticker: str) -> pd.DataFrame | None:  # pragma: no cover
+    """Sixty days of 30-minute crypto bars from yfinance; None when unavailable."""
+    import yfinance as yf
+
+    try:
+        raw = yf.Ticker(ticker).history(period="60d", interval="30m", auto_adjust=False)
     except Exception:
         return None
     return _normalize(raw, None)
@@ -215,6 +270,30 @@ def avg_daily_volume(
     return sum(totals) / len(totals)
 
 
+def avg_cumulative_volume(
+    history: pd.DataFrame | None, *, days: int = 20, exclude: date | None = None
+) -> dict[str, float]:
+    """Mean cumulative volume at each slot over the last ``days`` days.
+
+    The crypto RVOL denominator: for every (hour, minute) slot of the
+    day, the average — over the prior ``days`` complete Eastern days in
+    ``history`` — of that day's volume summed through the slot. The
+    equity book's RVOL divides by a fixed clock-window average instead,
+    which a market with no open or close cannot use. ``exclude`` drops
+    one day (today, in practice) so a partial day never dilutes its own
+    baseline.
+    """
+    if history is None or history.empty:
+        return {}
+    totals: dict[str, list[float]] = {}
+    for frame in _day_frames(history, exclude)[-days:]:
+        cumulative = frame["volume"].astype(float).cumsum()
+        for ts, volume in zip(frame.index, cumulative, strict=True):
+            key = f"{ts.hour}:{ts.minute:02d}"
+            totals.setdefault(key, []).append(float(volume))
+    return {slot: sum(values) / len(values) for slot, values in totals.items()}
+
+
 class BandCache:
     """Per-day noise bands and average volume, cached on disk by date.
 
@@ -268,6 +347,40 @@ class BandCache:
                 bands=by_slot(compute_noise_bands(history, exclude=day)),
                 bands_7=by_slot(compute_noise_bands(history, days=7, exclude=day)),
                 avg_daily_volume=avg_daily_volume(history, exclude=day),
+            )
+            data.setdefault(ticker, {})[day.isoformat()] = merged
+            self._write()
+            entry = merged
+        return dict(entry)
+
+    def get_crypto(
+        self,
+        ticker: str,
+        day: date,
+        history_fn: BarsFn = fetch_crypto_history_30m,
+    ) -> dict[str, Any]:
+        """``{"crypto_bands": {...}, "crypto_avg_cum_volume": {...}}`` for a day.
+
+        The crypto book's baselines, cached in the same file under the
+        same once-per-ticker-per-day discipline: the 14-day noise bands
+        over the full 24-hour Eastern day, and the 20-day average
+        cumulative volume per slot that crypto RVOL divides by.
+        """
+        data = self._read()
+        entry = data.get(ticker, {}).get(day.isoformat())
+        if entry is None or "crypto_bands" not in entry or "crypto_avg_cum_volume" not in entry:
+            history = history_fn(ticker)
+
+            def by_slot(bands: dict[tuple[int, int], float]) -> dict[str, float]:
+                return {f"{h}:{m:02d}": round(v, 6) for (h, m), v in sorted(bands.items())}
+
+            merged = dict(entry or {})
+            merged.update(
+                crypto_bands=by_slot(compute_noise_bands(history, exclude=day)),
+                crypto_avg_cum_volume={
+                    slot: round(value, 2)
+                    for slot, value in avg_cumulative_volume(history, exclude=day).items()
+                },
             )
             data.setdefault(ticker, {})[day.isoformat()] = merged
             self._write()
@@ -491,5 +604,98 @@ def vetoed_candidates(
         _candidate(sig)
         for sig in signals.values()
         if _gate_passes(sig, profile) and sig.get("earnings_today")
+    ]
+    return sorted(out, key=lambda c: int(c["rs_rank"]))
+
+
+def build_crypto_signals(
+    tickers: list[str],
+    now: datetime,
+    *,
+    today_fn: BarsFn = fetch_crypto_today_bars,
+    history_fn: BarsFn = fetch_crypto_history_30m,
+    cache: BandCache | None = None,
+) -> dict[str, dict[str, Any]]:
+    """One signal snapshot per crypto ticker, on the Eastern calendar day.
+
+    The same snapshot shape as :func:`build_signals`, adapted to a
+    market that never opens or closes: the day is the Eastern calendar
+    day, the day open is its first 30-minute bar, VWAP runs over the
+    day's bars, and RVOL divides the volume so far today by the average
+    *cumulative* volume at this same slot over prior days — there is no
+    session to scale by. Relative strength is measured against BTC the
+    way the equity books measure it against SPY: ``rs`` is the ticker's
+    return from the day open minus BTC's (BTC's own rs is 0). A ticker
+    whose bars cannot be fetched keeps an all-None snapshot and so can
+    never qualify.
+    """
+    now = now.astimezone(ET)
+    cache = cache if cache is not None else BandCache()
+    slot = slot_for(now)
+    slot_key = f"{slot[0]}:{slot[1]:02d}"
+    signals: dict[str, dict[str, Any]] = {}
+    for raw in tickers:
+        ticker = raw.strip().upper()
+        if ticker in signals:
+            continue
+        sig = _blank(ticker)
+        try:
+            bars = today_fn(ticker)
+        except Exception:
+            bars = None
+        if bars is not None and not bars.empty:
+            price = float(bars["close"].iloc[-1])
+            day_open = float(bars["open"].iloc[0])
+            volume_today = float(bars["volume"].astype(float).sum())
+            sig.update(
+                price=price,
+                day_open=day_open,
+                vwap=compute_vwap(bars),
+                volume_today=volume_today,
+                ret_from_open=price / day_open - 1.0 if day_open > 0 else None,
+            )
+            try:
+                entry = cache.get_crypto(ticker, now.date(), history_fn)
+            except Exception:
+                entry = {"crypto_bands": {}, "crypto_avg_cum_volume": {}}
+            bands: Mapping[str, Any] = entry.get("crypto_bands") or {}
+            band = bands.get(slot_key)
+            sig["band_pct"] = float(band) if band is not None else None
+            avg_cum: Mapping[str, Any] = entry.get("crypto_avg_cum_volume") or {}
+            avg_volume = avg_cum.get(slot_key)
+            if avg_volume:
+                sig["rvol"] = volume_today / float(avg_volume)
+        signals[ticker] = sig
+    anchor = signals.get(CRYPTO_ANCHOR)
+    anchor_ret = anchor.get("ret_from_open") if anchor else None
+    ranked = sorted(
+        (t for t, s in signals.items() if s["ret_from_open"] is not None),
+        key=lambda t: float(signals[t]["ret_from_open"]),
+        reverse=True,
+    )
+    for rank, ticker in enumerate(ranked, start=1):
+        signals[ticker]["rs_rank"] = rank
+        if anchor_ret is not None:
+            signals[ticker]["rs"] = float(signals[ticker]["ret_from_open"]) - float(anchor_ret)
+    return signals
+
+
+def crypto_qualified_candidates(
+    signals: Mapping[str, Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """The crypto tickers passing every champion gate right now, strongest first.
+
+    The champion gates unchanged — above the noise band and above VWAP,
+    top-3 by relative strength, RVOL at least 1.0 — plus the anchor
+    rule: an altcoin must be *beating Bitcoin* (``rs > 0``), not merely
+    rising; BTC itself qualifies on its own gates. There is no entry
+    window and no earnings veto: the market never closes and coins do
+    not report earnings.
+    """
+    out = [
+        _candidate(sig)
+        for sig in signals.values()
+        if _gate_passes(sig, CHAMPION)
+        and (sig["ticker"] == CRYPTO_ANCHOR or (sig.get("rs") is not None and float(sig["rs"]) > 0))
     ]
     return sorted(out, key=lambda c: int(c["rs_rank"]))

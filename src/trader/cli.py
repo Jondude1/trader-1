@@ -493,10 +493,12 @@ def cmd_paper(args: argparse.Namespace) -> int:
                 [*_paper_tickers(account), *(t for book in books for t in book.held_tickers())]
             )
         )
+        tickers = list(dict.fromkeys([*tickers, *account.crypto_book().held_tickers()]))
         quotes = get_quotes(tickers)
         before = account.snapshot(quotes)
         account.ensure_race(float(before["total_value"]), quotes.get("SPY"), now_et())
         account.ensure_variants(float(before["total_value"]), now_et())
+        account.ensure_crypto(now_et())
         print(json.dumps(account.scorecard(quotes), indent=2))
         return 0
     if args.paper_command == "session":
