@@ -49,17 +49,38 @@ every real session, sharing the session's one signal computation, and
 the guardian and the flatten cover every book. Challengers never call
 Hermes and never touch the real account — they exist so a better rule
 set can prove itself over at least 20 race days before Jon promotes it.
+
+Playbook v5 puts a four-seat panel over the real book, by Jon's standing
+rule: Helios, Hermes, Claude and Google each vote independently — a
+blind ballot, no seat seeing another's vote — and only a consensus may
+trade. The panel itself is convened outside this service (a Helios
+cycle); what lives here is the plumbing and the enforcement. The service
+exposes the exact pre-decision context (:func:`panel_context`, including
+the code exits that would fire), accepts a panel decision
+(:func:`run_panel_session`), and verifies the consensus in code before
+anything executes: a buy needs at least 3 of the 4 seats naming the same
+ticker — or every seat present, when fewer than four votes arrive, so a
+missing seat raises the bar instead of lowering it — and any seat's veto
+of a ticker blocks its buy outright. Discretionary sells need the same
+consensus; the code exits never wait for the panel and fire first,
+exactly as they do before Hermes. Every gate after the consensus
+(qualification, sizing, caps, breakers) still applies: consensus is
+necessary, never sufficient. While ``panel_mode`` is on, the loop stops
+running automatic real-book sessions and leaves them to the panel; the
+guardian, the flatten and the mechanical books carry on unchanged.
 """
 
 from __future__ import annotations
 
+import json
+import re
 import time as time_module
 from collections.abc import Callable, Mapping
 from datetime import datetime, time, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from trader.hermes import HermesClient, HermesError
+from trader.hermes import HermesClient, HermesError, parse_reply
 from trader.paper import (
     WATCHLIST,
     PaperAccount,
@@ -211,6 +232,20 @@ def _intraday(detail: Mapping[str, Any] | None) -> dict[str, Any]:
     }
 
 
+def _candidate_view(c: Mapping[str, Any]) -> dict[str, Any]:
+    """One qualified (or vetoed) candidate as the context presents it."""
+    return {
+        "ticker": c["ticker"],
+        "price": c["price"],
+        "vwap": c["vwap"],
+        "band_pct": c["band_pct"],
+        "ret_from_open": c["ret_from_open"],
+        "rs": c["rs"],
+        "rs_rank": c["rs_rank"],
+        "rvol": c["rvol"],
+    }
+
+
 def build_context(
     state: Mapping[str, Any],
     snapshot: Mapping[str, Any],
@@ -271,19 +306,7 @@ def build_context(
         "positions": positions,
         "watchlist": watchlist,
         "recent_trades": recent,
-        "qualified_candidates": [
-            {
-                "ticker": c["ticker"],
-                "price": c["price"],
-                "vwap": c["vwap"],
-                "band_pct": c["band_pct"],
-                "ret_from_open": c["ret_from_open"],
-                "rs": c["rs"],
-                "rs_rank": c["rs_rank"],
-                "rvol": c["rvol"],
-            }
-            for c in (candidates or [])
-        ],
+        "qualified_candidates": [_candidate_view(c) for c in (candidates or [])],
         "risk": (
             {
                 "day_pnl_pct": round(float(risk["day_pnl_pct"]), 4),
@@ -339,6 +362,57 @@ def flatten_positions(
     return exits
 
 
+def _exit_decision(
+    ticker: str,
+    pos: Mapping[str, Any],
+    price: float | None,
+    signals: Mapping[str, Mapping[str, Any]],
+    now: datetime,
+    profile: Profile,
+) -> tuple[str | None, str | None, float] | None:
+    """One position's exit evaluation: (rule, reason, effective stop).
+
+    ``rule`` and ``reason`` are None when no exit has been earned; the
+    third element is always the stop the position is judged against —
+    for a trailing profile, the ratcheted one, computed here but never
+    written by this function, so the caller can persist a ratchet even
+    on a sweep that sells nothing. Returns None only when the position
+    lacks the metadata (or the price) to judge it at all. The rules, in
+    order: the hard stop, the VWAP loss (entered above VWAP, now below
+    it), the profit target (+2R for the champion), and the time stop
+    for a trade that has not reached +1R within the profile's minutes.
+    This one evaluation is shared by the executing sweeps
+    (:func:`_code_exits`) and by the panel context's read-only preview
+    (:func:`_pending_exits`), so what the panel is told would fire is
+    exactly what a session would do.
+    """
+    entry, stop, rps = pos.get("entry_price"), pos.get("stop_price"), pos.get("risk_per_share")
+    if entry is None or stop is None or rps is None or price is None:
+        return None
+    entry, stop, rps = float(entry), float(stop), float(rps)
+    if profile.trailing:
+        if price >= entry + 2 * rps:
+            stop = max(stop, entry + rps)
+        elif price >= entry + rps:
+            stop = max(stop, entry)
+    if price <= stop:
+        return "stop", STOP_REASON, stop
+    vwap_now = signals.get(ticker, {}).get("vwap")
+    entry_vwap = pos.get("entry_vwap")
+    if (
+        entry_vwap is not None
+        and entry > float(entry_vwap)
+        and vwap_now is not None
+        and price < float(vwap_now)
+    ):
+        return "vwap", VWAP_REASON, stop
+    if not profile.trailing and price >= entry + profile.target_r * rps:
+        return "target", TARGET_REASON, stop
+    if _held_minutes(pos, now) >= profile.time_stop_min and price - entry < rps:
+        return "time", f"Sold by the system's {profile.time_stop_min}-minute time stop", stop
+    return None, None, stop
+
+
 def _code_exits(
     account: PaperAccount,
     signals: Mapping[str, Mapping[str, Any]],
@@ -348,54 +422,23 @@ def _code_exits(
 ) -> list[dict[str, Any]]:
     """The mechanical exits, evaluated for every position before Hermes.
 
-    In order: the hard stop, the VWAP loss (entered above VWAP, now below
-    it), the profit target (+2R for the champion), and the time stop for
-    a trade that has not reached +1R within the profile's minutes. A
-    stop-loss exit also bans the ticker for the rest of the day. This
-    one implementation is shared by full sessions and by the guardian's
-    five-minute sweeps (Playbook v3); exits are judged against the quote
-    and filled at the slipped price.
-
-    A trailing profile (Playbook v4's ``runner``) has no fixed target:
-    before the checks, its stop ratchets up — to breakeven once price
-    reaches entry + 1R, to entry + 1R once price reaches entry + 2R —
-    and the ratchet is written back to the book, so it never moves down
-    and every later sweep judges against the trailed stop.
+    The rules themselves live in :func:`_exit_decision`; this is the
+    executing half — a trailing profile's ratcheted stop is written
+    back to the book first (so it never moves down and every later
+    sweep judges against the same number), then the position is sold
+    at the slipped price. A stop-loss exit also bans the ticker for
+    the rest of the day. Shared by full sessions and by the guardian's
+    five-minute sweeps (Playbook v3).
     """
     exits: list[dict[str, Any]] = []
     for ticker, pos in sorted(account.positions_detail().items()):
-        entry, stop, rps = pos.get("entry_price"), pos.get("stop_price"), pos.get("risk_per_share")
         price = quotes.get(ticker)
-        if entry is None or stop is None or rps is None or price is None:
+        evaluation = _exit_decision(ticker, pos, price, signals, now, profile)
+        if evaluation is None or price is None:
             continue
-        entry, stop, rps = float(entry), float(stop), float(rps)
-        if profile.trailing:
-            trailed = stop
-            if price >= entry + 2 * rps:
-                trailed = max(trailed, entry + rps)
-            elif price >= entry + rps:
-                trailed = max(trailed, entry)
-            if trailed > stop and account.update_stop(ticker, trailed):
-                stop = trailed
-        rule: str | None = None
-        reason: str | None = None
-        if price <= stop:
-            rule, reason = "stop", STOP_REASON
-        else:
-            vwap_now = signals.get(ticker, {}).get("vwap")
-            entry_vwap = pos.get("entry_vwap")
-            if (
-                entry_vwap is not None
-                and entry > float(entry_vwap)
-                and vwap_now is not None
-                and price < float(vwap_now)
-            ):
-                rule, reason = "vwap", VWAP_REASON
-            elif not profile.trailing and price >= entry + profile.target_r * rps:
-                rule, reason = "target", TARGET_REASON
-            elif _held_minutes(pos, now) >= profile.time_stop_min and price - entry < rps:
-                rule = "time"
-                reason = f"Sold by the system's {profile.time_stop_min}-minute time stop"
+        rule, reason, stop = evaluation
+        if profile.trailing and stop > float(pos["stop_price"]):
+            account.update_stop(ticker, stop)
         if rule is None or reason is None:
             continue
         try:
@@ -408,6 +451,207 @@ def _code_exits(
     return exits
 
 
+def _pending_exits(
+    account: PaperAccount,
+    signals: Mapping[str, Mapping[str, Any]],
+    quotes: Mapping[str, float],
+    now: datetime,
+    profile: Profile = CHAMPION,
+) -> list[dict[str, Any]]:
+    """The code exits that would fire if a session ran now — read-only.
+
+    The same :func:`_exit_decision` evaluation as the executing sweep,
+    with nothing sold, no ratchet written and nothing recorded: the
+    preview the panel context hands the four seats (Playbook v5), so
+    they vote knowing what the system is about to do anyway.
+    """
+    out: list[dict[str, Any]] = []
+    for ticker, pos in sorted(account.positions_detail().items()):
+        evaluation = _exit_decision(ticker, pos, quotes.get(ticker), signals, now, profile)
+        if evaluation is not None and evaluation[0] is not None:
+            out.append({"ticker": ticker, "rule": evaluation[0]})
+    return out
+
+
+# -- the Playbook v5 panel ----------------------------------------------------
+#
+# Jon's standing rule: every real-book decision is run through four minds
+# — Helios, Hermes, Claude, Google — each voting independently (a blind
+# ballot), then a consensus. The panel convenes outside this service; the
+# code here validates what it sends, verifies the consensus against the
+# votes, and only then lets the ordinary pipeline execute it.
+
+#: The four seats, by the names the panel cycle uses for them.
+PANEL_SEATS = ("helios", "hermes", "claude", "google")
+
+#: The actions a seat may vote for (a decision uses Hermes's buy/sell/hold).
+PANEL_VOTE_ACTIONS = ("buy", "sell", "hold", "none")
+
+
+def parse_panel_payload(data: Any) -> dict[str, Any]:
+    """Validate one panel-act body into ``{votes, decision}``.
+
+    The decision is held to exactly the standard a Hermes reply is held
+    to (it is parsed by :func:`trader.hermes.parse_reply`); the votes
+    are normalized — seats and tickers cased, missing optional fields
+    defaulted — so what the session record stores is the canonical
+    ballot. Anything malformed raises :class:`RequestError`.
+    """
+    if not isinstance(data, dict):
+        raise RequestError("the panel request body must be a JSON object")
+    raw_votes = data.get("votes")
+    if not isinstance(raw_votes, list):
+        raise RequestError("the panel request has no votes list")
+    votes = [_validate_vote(v) for v in raw_votes]
+    raw_decision = data.get("decision")
+    if not isinstance(raw_decision, dict):
+        raise RequestError("the panel request has no decision object")
+    try:
+        decision = parse_reply(json.dumps(raw_decision))
+    except HermesError as exc:
+        raise RequestError(f"the panel decision is not usable ({exc})") from exc
+    return {"votes": votes, "decision": decision}
+
+
+def _validate_vote(item: Any) -> dict[str, Any]:
+    if not isinstance(item, dict):
+        raise RequestError("a panel vote was not an object")
+    seat = item.get("seat")
+    if not isinstance(seat, str) or seat.strip().lower() not in PANEL_SEATS:
+        raise RequestError(f"a panel vote has an unknown seat {seat!r}")
+    action = item.get("action")
+    if action not in PANEL_VOTE_ACTIONS:
+        raise RequestError(f"a panel vote has an unknown action {action!r}")
+    ticker = item.get("ticker")
+    if ticker is not None:
+        if not isinstance(ticker, str) or not ticker.strip():
+            raise RequestError("a panel vote's ticker was not text")
+        ticker = ticker.strip().upper()
+    if action in ("buy", "sell") and ticker is None:
+        raise RequestError(f"a {action} vote names no ticker")
+    confidence = item.get("confidence", 0.0)
+    if isinstance(confidence, bool) or not isinstance(confidence, (int, float)):
+        raise RequestError("a panel vote's confidence was not a number")
+    reason = item.get("reason", "")
+    if not isinstance(reason, str):
+        raise RequestError("a panel vote's reason was not text")
+    veto = item.get("veto")
+    if veto is not None and not isinstance(veto, str):
+        raise RequestError("a panel vote's veto was not text")
+    return {
+        "seat": seat.strip().lower(),
+        "action": action,
+        "ticker": ticker,
+        "confidence": float(confidence),
+        "reason": reason,
+        "veto": veto,
+    }
+
+
+def _supporting_seats(votes: list[Mapping[str, Any]], action: str, ticker: str) -> set[str]:
+    """The distinct seats that voted ``action`` on ``ticker``."""
+    return {str(v["seat"]) for v in votes if v["action"] == action and v.get("ticker") == ticker}
+
+
+def _vetoing_seats(votes: list[Mapping[str, Any]], ticker: str) -> list[str]:
+    """The seats whose veto names ``ticker`` (as a word in the veto text)."""
+    pattern = re.compile(rf"\b{re.escape(ticker)}\b")
+    return [
+        str(v["seat"])
+        for v in votes
+        if isinstance(v.get("veto"), str) and pattern.search(str(v["veto"]).upper())
+    ]
+
+
+def _verify_consensus(
+    votes: list[Mapping[str, Any]],
+    decisions: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Check a panel decision against its votes; return (accepted, outcomes).
+
+    The bar, in code, not in any seat's say-so: a buy or a discretionary
+    sell needs the backing of at least 3 of the 4 seats — and when fewer
+    than four seats voted, of *every* seat that did, so a missing seat
+    raises the bar rather than lowering it. A veto naming the ticker
+    kills a buy however the rest voted. Holds need nothing. Every
+    decision gets an outcome — accepted or rejected, and why — for the
+    session record.
+    """
+    present = {str(v["seat"]) for v in votes}
+    required = 3 if len(present) >= len(PANEL_SEATS) else len(present)
+    accepted: list[dict[str, Any]] = []
+    outcomes: list[dict[str, Any]] = []
+    for d in decisions:
+        action, ticker = d["action"], d["ticker"]
+        ok, why = True, "holds need no consensus"
+        if action in ("buy", "sell"):
+            verb = "buying" if action == "buy" else "selling"
+            vetoes = _vetoing_seats(votes, ticker) if action == "buy" else []
+            support = _supporting_seats(votes, action, ticker)
+            if vetoes:
+                ok = False
+                why = f"{ticker} was vetoed by {', '.join(vetoes)}"
+            elif not present:
+                ok = False
+                why = f"no panel votes were cast to back {verb} {ticker}"
+            elif len(support) >= required:
+                why = (
+                    f"{len(support)} of {len(present)} seats backed {verb} "
+                    f"{ticker} (needed {required})"
+                )
+            else:
+                ok = False
+                why = (
+                    f"only {len(support)} of {len(present)} seats backed "
+                    f"{verb} {ticker} (needed {required})"
+                )
+        outcomes.append({"action": action, "ticker": ticker, "accepted": ok, "reason": why})
+        if ok:
+            accepted.append(d)
+    return accepted, outcomes
+
+
+def panel_context(
+    account: PaperAccount,
+    *,
+    quotes_fn: Callable[[list[str]], dict[str, dict[str, float | None]]] = get_quote_details,
+    signals_fn: SignalsFn | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """The pre-decision context for the panel, read-only (Playbook v5).
+
+    Exactly what a real-book session would put in front of Hermes right
+    now — the :func:`build_context` payload — plus the candidates the
+    earnings veto blocked and ``pending_code_exits``: the code exits
+    that would fire if a session ran now, computed by
+    :func:`_pending_exits` without executing anything. Reading the
+    snapshot may refresh last-known prices and roll the day counters,
+    as any snapshot does; nothing here trades, records a session, or
+    starts the race.
+    """
+    now = now or now_et()
+    state = account.state()
+    tickers = list(dict.fromkeys([*WATCHLIST, *sorted(state["positions"])]))
+    details = quotes_fn(tickers)
+    quotes = prices_from_details(details)
+    snapshot = account.snapshot(quotes)
+    risk = _risk_view(account.state(), float(snapshot["total_value"]))
+    signals = signals_fn(tickers, now) if signals_fn is not None else build_signals(tickers, now)
+    context = build_context(
+        account.state(),
+        snapshot,
+        details,
+        now,
+        candidates=qualified_candidates(signals, now),
+        risk=risk,
+        raw_positions=account.positions_detail(),
+        signals=signals,
+    )
+    context["vetoed_candidates"] = [_candidate_view(c) for c in vetoed_candidates(signals, now)]
+    context["pending_code_exits"] = _pending_exits(account, signals, quotes, now)
+    return context
+
+
 def _run_real_session(
     account: PaperAccount,
     hermes: HermesClient | None = None,
@@ -415,10 +659,22 @@ def _run_real_session(
     quotes_fn: Callable[[list[str]], dict[str, dict[str, float | None]]] = get_quote_details,
     signals_fn: SignalsFn | None = None,
     now: datetime | None = None,
+    panel: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Run one Playbook v2 session on the real account (see :func:`run_session`)."""
+    """Run one Playbook v2 session on the real account (see :func:`run_session`).
+
+    With ``panel`` (a validated Playbook v5 payload, see
+    :func:`parse_panel_payload`), the panel's decision stands in for
+    the Hermes call — after :func:`_verify_consensus` has checked it
+    against the seats' votes in code. Everything before that point is
+    identical either way: the day roll, the backfill, the breakers and
+    the code exits never wait for any mind, silicon or otherwise.
+    """
     now = now or now_et()
     at = now.astimezone(ET).isoformat(timespec="seconds")
+    panel_votes: list[Mapping[str, Any]] = list(panel["votes"]) if panel is not None else []
+    panel_outcomes: list[dict[str, Any]] = []
+    panel_evaluated = False
     state = account.state()
     tickers = list(dict.fromkeys([*WATCHLIST, *sorted(state["positions"])]))
     details = quotes_fn(tickers)
@@ -451,6 +707,15 @@ def _run_real_session(
             qualified=qualified or [],
             vetoed=vetoed or [],
             code_exits=_exit_records(code_exits or []),
+            panel=(
+                {
+                    "votes": panel_votes,
+                    "outcomes": panel_outcomes,
+                    "evaluated": panel_evaluated,
+                }
+                if panel is not None
+                else None
+            ),
         )
         account.note_race_day(now)
         return {"at": at, "note": full, "decisions": decisions or [], "executed": executed}
@@ -517,23 +782,42 @@ def _run_real_session(
         raw_positions=account.positions_detail(),
         signals=signals,
     )
-    client = hermes or HermesClient()
-    try:
-        reply = client.decide(context)
-    except HermesError as exc:
-        note = f"Hermes couldn't be reached this session, so nothing new was traded. ({exc})"
-        return finish(
-            note,
-            [e["trade"] for e in exits],
-            qualified=qualified,
-            vetoed=vetoed,
-            code_exits=exits,
-        )
+    consensus_skips: list[str] = []
+    if panel is not None:
+        # The panel's decision stands in for the Hermes call — but only
+        # the parts of it the votes actually back, verified here in code.
+        accepted, outcomes = _verify_consensus(panel_votes, panel["decision"]["decisions"])
+        panel_outcomes = outcomes
+        panel_evaluated = True
+        actionable = [o for o in outcomes if o["action"] in ("buy", "sell")]
+        rejected = [o for o in actionable if not o["accepted"]]
+        consensus_skips = [str(o["reason"]) for o in rejected]
+        note = str(panel["decision"]["note"])
+        if actionable and len(rejected) == len(actionable):
+            # The whole decision died on consensus: the note leads with
+            # that, and the reasons are not repeated in the Skipped tail.
+            note = f"Panel decision rejected: {'; '.join(consensus_skips)}."
+            consensus_skips = []
+        reply: dict[str, Any] = {"note": note, "decisions": accepted}
+    else:
+        client = hermes or HermesClient()
+        try:
+            reply = client.decide(context)
+        except HermesError as exc:
+            note = f"Hermes couldn't be reached this session, so nothing new was traded. ({exc})"
+            return finish(
+                note,
+                [e["trade"] for e in exits],
+                qualified=qualified,
+                vetoed=vetoed,
+                code_exits=exits,
+            )
 
     candidate_map = {c["ticker"]: c for c in candidates}
     executed, skipped = _execute(
         account, reply["decisions"], quotes, snapshot, candidate_map, risk, now
     )
+    skipped = consensus_skips + skipped
     if exits:
         notes.append(_exits_summary(exits))
     note = reply["note"]
@@ -566,6 +850,36 @@ def run_session(
     """
     now = now or now_et()
     result = _run_real_session(account, hermes, quotes_fn=quotes_fn, signals_fn=signals_fn, now=now)
+    run_shadow_session(account, quotes_fn=quotes_fn, signals_fn=signals_fn, now=now)
+    run_variant_sessions(account, quotes_fn=quotes_fn, signals_fn=signals_fn, now=now)
+    return result
+
+
+def run_panel_session(
+    account: PaperAccount,
+    panel: Mapping[str, Any],
+    *,
+    quotes_fn: Callable[[list[str]], dict[str, dict[str, float | None]]] = get_quote_details,
+    signals_fn: SignalsFn | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Run one four-seat panel session on the real account (Playbook v5).
+
+    ``panel`` is a validated payload (see :func:`parse_panel_payload`):
+    the seats' blind votes and the consensus decision they produced.
+    The session is the ordinary pipeline — day roll, backfill, code
+    exits first, breakers, qualification — with the panel's decision in
+    place of the Hermes call and the consensus verified in code before
+    anything executes; the votes and the per-decision outcomes are
+    stored in the session record. The shadow and challenger sessions
+    run after, exactly as for a Hermes session: the controls never
+    panel. Returns ``{at, note, decisions, executed}`` with only the
+    consensus-accepted decisions in ``decisions``.
+    """
+    now = now or now_et()
+    result = _run_real_session(
+        account, None, quotes_fn=quotes_fn, signals_fn=signals_fn, now=now, panel=panel
+    )
     run_shadow_session(account, quotes_fn=quotes_fn, signals_fn=signals_fn, now=now)
     run_variant_sessions(account, quotes_fn=quotes_fn, signals_fn=signals_fn, now=now)
     return result
@@ -951,6 +1265,39 @@ def next_wake(account: PaperAccount, now: datetime) -> datetime:
     return min(wakes)
 
 
+def run_scheduled_slot(
+    account: PaperAccount,
+    hermes: HermesClient | None = None,
+    *,
+    quotes_fn: Callable[[list[str]], dict[str, dict[str, float | None]]] = get_quote_details,
+    signals_fn: SignalsFn | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """What one scheduled loop slot runs — the loop's decision, factored out.
+
+    Panel mode off, this is an ordinary full session. Panel mode on,
+    the real book's sessions belong to the panel, so the slot runs only
+    the mechanical books — the shadow and the challengers, exactly as
+    they run after any session — and reports the real book left
+    waiting. The guardian and the 15:55 flatten are not slot business
+    and are untouched either way.
+    """
+    now = now or now_et()
+    if account.panel_mode():
+        run_shadow_session(account, quotes_fn=quotes_fn, signals_fn=signals_fn, now=now)
+        run_variant_sessions(account, quotes_fn=quotes_fn, signals_fn=signals_fn, now=now)
+        return {
+            "at": now.astimezone(ET).isoformat(timespec="seconds"),
+            "note": (
+                "Panel mode is on — the real book waits for the panel; "
+                "the shadow and lab sessions ran without it."
+            ),
+            "decisions": [],
+            "executed": [],
+        }
+    return run_session(account, hermes, quotes_fn=quotes_fn, signals_fn=signals_fn, now=now)
+
+
 def run_loop(  # pragma: no cover - blocks forever, like serve
     account: PaperAccount,
     hermes: HermesClient | None = None,
@@ -967,7 +1314,9 @@ def run_loop(  # pragma: no cover - blocks forever, like serve
     shadow, and the Playbook v4 lab. Between sessions, while any position
     is open in any book, the guardian re-checks the code exits every
     five minutes (Playbook v3) — it never asks Hermes and never writes a
-    session record.
+    session record. While panel mode is on (Playbook v5), a slot runs
+    only the mechanical books via :func:`run_scheduled_slot`; the real
+    book's sessions are the panel's to convene.
     """
     fired: set[str] = set()
     last_guardian: datetime | None = None
@@ -1003,7 +1352,7 @@ def run_loop(  # pragma: no cover - blocks forever, like serve
                 if last is not None and now - last < timedelta(minutes=10):
                     print(f"[{key}] slot skipped: a session ran recently", flush=True)
                 else:
-                    result = run_session(
+                    result = run_scheduled_slot(
                         account, hermes, quotes_fn=quotes_fn, signals_fn=signals_fn, now=now
                     )
                     print(

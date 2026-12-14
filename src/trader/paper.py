@@ -24,6 +24,12 @@ sections, one per challenger profile in :mod:`trader.profiles`, seeded
 and deposit-mirrored exactly like the shadow. Each book also remembers
 its closed trades (for win rate) and a sampled value history (for max
 drawdown), which the scorecard's ``variants`` array reports.
+
+Playbook v5 adds the four-seat panel: a ``panel_mode`` flag at the top
+level of the file. While it is on, the loop leaves the real book's
+sessions to an external panel cycle (see :mod:`trader.session`); panel
+sessions store their votes and consensus outcomes in the session record,
+under the same kept-in-the-file rule as the other Playbook extras.
 """
 
 from __future__ import annotations
@@ -218,20 +224,44 @@ class PaperAccount:
         seed["risk"] = risk
         return seed
 
+    def _write_file(self, payload: Mapping[str, Any]) -> None:
+        tmp = self.path.with_name(f".{self.path.name}.{uuid.uuid4().hex}.tmp")
+        tmp.write_text(json.dumps(payload, indent=1, allow_nan=False) + "\n")
+        os.replace(tmp, self.path)
+
     def _save(self, state: Mapping[str, Any]) -> None:
         if self.section is None:
             payload: dict[str, Any] = dict(state)
         else:
             payload = self._load_file()
             payload[self.section] = dict(state)
-        tmp = self.path.with_name(f".{self.path.name}.{uuid.uuid4().hex}.tmp")
-        tmp.write_text(json.dumps(payload, indent=1, allow_nan=False) + "\n")
-        os.replace(tmp, self.path)
+        self._write_file(payload)
 
     def state(self) -> dict[str, Any]:
         """The raw state, read under the lock."""
         with self._locked():
             return self._load()
+
+    # -- the Playbook v5 panel switch ---------------------------------------
+
+    def panel_mode(self) -> bool:
+        """True while the four-seat panel owns the real book's sessions.
+
+        The flag lives at the top level of the state file, beside the
+        books rather than inside any of them: it describes who may make
+        the *real* account trade, and the loop, the API and the panel
+        cycle all read the same switch.
+        """
+        with self._locked():
+            return bool(self._load_file().get("panel_mode"))
+
+    def set_panel_mode(self, enabled: bool) -> bool:
+        """Persist the panel switch; returns the value now in force."""
+        with self._locked():
+            raw = self._load_file()
+            raw["panel_mode"] = bool(enabled)
+            self._write_file(raw)
+        return bool(enabled)
 
     # -- operations ---------------------------------------------------------
 
@@ -396,6 +426,7 @@ class PaperAccount:
         qualified: list[str] | None = None,
         code_exits: list[dict[str, Any]] | None = None,
         vetoed: list[str] | None = None,
+        panel: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Remember the newest session for the app's account screen.
 
@@ -403,7 +434,10 @@ class PaperAccount:
         qualified, which would-be candidates the earnings veto blocked,
         and which code exits fired; the app contract only ever sees
         ``{at, note, trades_made}``, which is what this returns and
-        what :meth:`snapshot` projects.
+        what :meth:`snapshot` projects. A Playbook v5 panel session
+        also stores its ``panel`` record — the four seats' votes and
+        the consensus outcome per decision — under the same rule: kept
+        in the file, never projected to the app.
         """
         session: dict[str, Any] = {
             "at": now_et().isoformat(timespec="seconds"),
@@ -416,6 +450,12 @@ class PaperAccount:
             session["vetoed"] = list(vetoed)
         if code_exits is not None:
             session["code_exits"] = [dict(e) for e in code_exits]
+        if panel is not None:
+            session["panel"] = {
+                "votes": [dict(v) for v in panel.get("votes", [])],
+                "outcomes": [dict(o) for o in panel.get("outcomes", [])],
+                "evaluated": bool(panel.get("evaluated", False)),
+            }
         with self._locked():
             state = self._load()
             state["last_session"] = session
