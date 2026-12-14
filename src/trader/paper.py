@@ -1,9 +1,9 @@
 """The paper-trading account Hermes manages for Jon.
 
 This is a test account with fake money. Jon adds $50 or $100 at a time from
-the phone app, and Hermes (the house AI on Athena) decides what to buy and
-sell at live prices, a few times each market day and whenever Jon taps "act
-now". There is no broker anywhere in this module and no real order can ever
+the phone app, and Hermes (the house AI on Athena) day-trades it at live
+prices — a session every half hour while the market is open, and whenever
+Jon taps "act now". There is no broker anywhere in this module and no real order can ever
 be placed: a "trade" is just an entry in a JSON file, filled at the current
 quote.
 
@@ -310,16 +310,33 @@ class PaperAccount:
 # -- live quotes ------------------------------------------------------------
 
 
+def _fi(info: Any, name: str) -> float | None:
+    """One fast-info field as a float, or None when yfinance won't say.
+
+    yfinance's fast info varies by version — attribute on some, mapping on
+    others, and any single field can be missing or raise — so every field
+    is fetched defensively.
+    """
+    try:
+        value = getattr(info, name, None)
+        if value is None and isinstance(info, Mapping):
+            value = info.get(name)
+        return float(value) if value else None
+    except (TypeError, ValueError):
+        return None
+
+
 def _fast_info(ticker: str) -> dict[str, float | None]:
-    """Latest price and previous close from yfinance's fast info."""
+    """Latest price and the day's shape from yfinance's fast info."""
     import yfinance as yf
 
     info = yf.Ticker(ticker).fast_info
-    price = getattr(info, "last_price", None)
-    prev = getattr(info, "previous_close", None)
     return {
-        "price": float(price) if price else None,
-        "prev_close": float(prev) if prev else None,
+        "price": _fi(info, "last_price"),
+        "prev_close": _fi(info, "previous_close"),
+        "day_open": _fi(info, "open"),
+        "day_high": _fi(info, "day_high"),
+        "day_low": _fi(info, "day_low"),
     }
 
 
@@ -337,11 +354,17 @@ def get_quote_details(
     fast_info: Any = None,
     daily_closes: Any = None,
 ) -> dict[str, dict[str, float | None]]:
-    """Live quotes: ``{ticker: {"price": float, "change_pct": float | None}}``.
+    """Live quotes: ``{ticker: {"price": ..., "change_pct": ..., ...}}``.
 
-    The fast intraday price wins; the last daily close is the fallback. A
-    ticker whose price cannot be found at all is left out rather than
-    guessed. Never raises: one bad ticker must not sink the whole snapshot.
+    Each entry carries the price, ``change_pct`` (the day move against the
+    previous close, as a fraction) and the intraday fields ``day_open``,
+    ``day_high``, ``day_low`` and ``range_pos`` — where the price sits in
+    the day's range, 0 at the low and 1 at the high. The fast intraday
+    price wins; the last daily close is the fallback, and a ticker priced
+    from the fallback gets None for the intraday fields: they describe a
+    live day, not a stale close. A ticker whose price cannot be found at
+    all is left out rather than guessed. Never raises: one bad ticker must
+    not sink the whole snapshot.
     """
     fast_info = fast_info or _fast_info
     daily_closes = daily_closes or _daily_closes
@@ -352,9 +375,16 @@ def get_quote_details(
             continue
         price: float | None = None
         prev: float | None = None
+        day_open: float | None = None
+        day_high: float | None = None
+        day_low: float | None = None
         try:
             info = fast_info(ticker)
             price, prev = info.get("price"), info.get("prev_close")
+            if price is not None:
+                day_open = info.get("day_open")
+                day_high = info.get("day_high")
+                day_low = info.get("day_low")
         except Exception:
             price = prev = None
         if price is None:
@@ -368,7 +398,17 @@ def get_quote_details(
         if price is None or not math.isfinite(price) or price <= 0:
             continue
         change = price / prev - 1 if prev else None
-        out[ticker] = {"price": float(price), "change_pct": change}
+        range_pos: float | None = None
+        if day_high is not None and day_low is not None and day_high > day_low:
+            range_pos = round(min(1.0, max(0.0, (price - day_low) / (day_high - day_low))), 4)
+        out[ticker] = {
+            "price": float(price),
+            "change_pct": change,
+            "day_open": float(day_open) if day_open else None,
+            "day_high": float(day_high) if day_high else None,
+            "day_low": float(day_low) if day_low else None,
+            "range_pos": range_pos,
+        }
     return out
 
 

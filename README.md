@@ -72,7 +72,7 @@ example of the output, not evidence of an edge.
 | `trader serve [--host 127.0.0.1] [--port 8770]` | Serve backtests to the phone app (JSON API). App runs are logged like any other. |
 | `trader paper status` | Print the paper account (fake money, Hermes trading) at live prices. |
 | `trader paper session` | Run one Hermes decision session on the paper account now. |
-| `trader paper loop` | Run paper sessions at 10:00, 13:00 and 15:30 ET, Mon–Fri, forever. |
+| `trader paper loop` | Run paper sessions every 30 minutes while the market is open (9:30–16:00 ET), Mon–Fri, forever. |
 
 Useful options on `backtest` and `walkforward`:
 
@@ -136,10 +136,15 @@ filled at the current quote.
 
 - Jon adds fake money from the app, **$50 or $100 at a time** (`POST /api/v1/paper/deposit`).
   Those are the only two amounts.
-- Hermes runs a **decision session at 10:00, 13:00 and 15:30 Eastern, Monday to Friday**,
-  and whenever Jon taps "act now" in the app (`POST /api/v1/paper/act`). It sees the cash,
-  the positions and live watchlist quotes, and answers with buys, sells or holds, each with
-  a one-sentence reason. Every decision is checked against the account before it fills:
+- Hermes is briefed as an **active day trader**: each session it scans the watchlist for
+  today's strongest move, buys what is moving, and holds, trims or exits positions as the
+  day develops — an index position gets no special treatment. It runs a **decision
+  session every 30 minutes while the market is open (9:30–16:00 Eastern, Monday to
+  Friday)**, and whenever Jon taps "act now" in the app (`POST /api/v1/paper/act`). It sees
+  the cash, the positions and live watchlist quotes — including each ticker's day move
+  and where its price sits in the day's range — and answers with buys, sells or holds,
+  each with a one-sentence reason. Every decision is checked against the account before
+  it fills:
   watchlist tickers only, never more cash than the account holds, never more shares than
   it owns, at most five trades a session. If Hermes is unreachable, the session quietly
   makes no trades and its note says why.

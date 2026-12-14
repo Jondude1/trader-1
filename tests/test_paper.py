@@ -151,8 +151,40 @@ def test_quotes_fall_back_to_daily_close() -> None:
 
     closes = {"SPY": [480.0, 495.0], "QQQ": [390.0, 400.0], "AMD": [99.0]}
     out = _details(fast_info=down, daily_closes=lambda t: closes[t])
-    assert out["SPY"] == {"price": 495.0, "change_pct": pytest.approx(495.0 / 480.0 - 1)}
-    assert out["AMD"] == {"price": 99.0, "change_pct": None}
+    no_day = {"day_open": None, "day_high": None, "day_low": None, "range_pos": None}
+    assert out["SPY"] == {"price": 495.0, "change_pct": pytest.approx(495.0 / 480.0 - 1), **no_day}
+    assert out["AMD"] == {"price": 99.0, "change_pct": None, **no_day}
+
+
+def test_quotes_carry_the_days_range() -> None:
+    def fast(ticker: str) -> dict[str, float | None]:
+        return {
+            "price": 500.0,
+            "prev_close": 490.0,
+            "day_open": 495.0,
+            "day_high": 510.0,
+            "day_low": 480.0,
+        }
+
+    out = get_quote_details(["SPY"], fast_info=fast, daily_closes=lambda t: [])
+    spy = out["SPY"]
+    assert spy["change_pct"] == pytest.approx(500.0 / 490.0 - 1)  # a fraction, not percent
+    assert spy["day_open"] == 495.0 and spy["day_high"] == 510.0 and spy["day_low"] == 480.0
+    assert spy["range_pos"] == pytest.approx((500.0 - 480.0) / (510.0 - 480.0), abs=1e-4)
+
+
+def test_quotes_flat_day_has_no_range_position() -> None:
+    def fast(ticker: str) -> dict[str, float | None]:
+        return {
+            "price": 500.0,
+            "prev_close": 500.0,
+            "day_open": 500.0,
+            "day_high": 500.0,
+            "day_low": 500.0,
+        }
+
+    out = get_quote_details(["SPY"], fast_info=fast, daily_closes=lambda t: [])
+    assert out["SPY"]["range_pos"] is None
 
 
 def test_quotes_omit_the_priceless() -> None:
