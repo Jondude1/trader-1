@@ -13,9 +13,13 @@ import com.github.takahirom.roborazzi.captureRoboImage
 import com.jondude.trader.core.Health
 import com.jondude.trader.core.LogSummary
 import com.jondude.trader.core.PaperLastSession
+import com.jondude.trader.core.PaperLabBook
+import com.jondude.trader.core.PaperLabDay
+import com.jondude.trader.core.PaperLabPosition
 import com.jondude.trader.core.PaperPosition
 import com.jondude.trader.core.PaperScorecard
 import com.jondude.trader.core.PaperScorecardLine
+import com.jondude.trader.core.PaperScorecardVariant
 import com.jondude.trader.core.PaperSnapshot
 import com.jondude.trader.core.PaperTrade
 import com.jondude.trader.core.ParamInfo
@@ -27,9 +31,11 @@ import com.jondude.trader.core.parseBundle
 import com.jondude.trader.store.NexusSettings
 import com.jondude.trader.store.ResultsState
 import com.jondude.trader.ui.ConnectionTest
+import com.jondude.trader.ui.LabBookState
 import com.jondude.trader.ui.LiveLogState
 import com.jondude.trader.ui.NewRunState
 import com.jondude.trader.ui.PaperState
+import com.jondude.trader.ui.screens.LabBookContent
 import com.jondude.trader.ui.screens.LogContent
 import com.jondude.trader.ui.screens.NewRunContent
 import com.jondude.trader.ui.screens.PaperContent
@@ -153,6 +159,87 @@ class ScreensTest {
         compose.onNodeWithText("$150.10").assertExists()
         compose.onNodeWithText("$148.00").assertExists()
         compose.onRoot().captureRoboImage("screenshots/11-paper-scorecard.png")
+    }
+
+    @Test
+    @Config(qualifiers = "w411dp-h1800dp-xxhdpi")
+    fun paperScorecardLabBooks() {
+        val card = PaperScorecard(
+            raceStartDate = "2026-12-14",
+            tradingDays = 3,
+            windowDays = 60,
+            real = PaperScorecardLine(155.04, 0.0336),
+            shadow = PaperScorecardLine(150.10, 0.0007),
+            spyHold = PaperScorecardLine(148.00, -0.0133),
+            variants = listOf(
+                PaperScorecardVariant(name = "champion", value = 150.10, returnPct = 0.0007, trades = 4),
+                PaperScorecardVariant(name = "crypto", value = 80.50, returnPct = 0.0733, trades = 1),
+            ),
+        )
+        var opened: String? = null
+        show {
+            PaperContent(
+                PaperState(snapshot = paperSnapshot, trades = paperTrades, scorecard = card, loaded = true),
+                onRefresh = {},
+                onDeposit = {},
+                onActNow = {},
+                onOpenLab = { opened = it },
+            )
+        }
+        compose.onNodeWithText("Lab books — tap one to see its positions and trades.").assertExists()
+        compose.onNodeWithText("Champion").assertExists()
+        compose.onNodeWithText("4 trades").assertExists()
+        compose.onNodeWithText("Crypto").assertExists()
+        compose.onNodeWithText("$80.50").assertExists()
+        compose.onNodeWithText("1 trade").assertExists()
+        compose.onNodeWithText("Crypto").performClick()
+        assertEquals("crypto", opened)
+    }
+
+    @Test
+    @Config(qualifiers = "w411dp-h1800dp-xxhdpi")
+    fun labBookDetail() {
+        val book = PaperLabBook(
+            name = "crypto",
+            cash = 20.0,
+            value = 80.50,
+            base = 75.0,
+            returnPct = 0.0733,
+            positions = listOf(
+                PaperLabPosition(
+                    ticker = "BTC-USD",
+                    shares = 0.55,
+                    avgCost = 100.0,
+                    price = 110.0,
+                    pnlPct = 0.1,
+                    stopPrice = 95.0,
+                ),
+            ),
+            trades = listOf(
+                PaperTrade(
+                    "c1",
+                    "2026-12-14T15:05:00Z",
+                    "BUY",
+                    "BTC-USD",
+                    0.55,
+                    100.50,
+                    55.28,
+                    "Bought by the system's crypto rules.",
+                ),
+            ),
+            day = PaperLabDay(buysToday = 1),
+        )
+        show { LabBookContent(LabBookState(name = "crypto", book = book), onRefresh = {}) }
+        compose.onNodeWithText("Crypto — lab book, fake money").assertExists()
+        compose.onNodeWithText("$80.50").assertExists()
+        compose.onNodeWithText("$75.00").assertExists()
+        compose.onNodeWithText("+7.3%").assertExists()
+        compose.onNodeWithText("1 buy today.").assertExists()
+        // The position row and the trade row both name the coin.
+        compose.onAllNodesWithText("BTC-USD").assertCountEquals(2)
+        compose.onNodeWithText("Stop at $95.00").assertExists()
+        compose.onNodeWithText("Bought by the system's crypto rules.").assertExists()
+        compose.onRoot().captureRoboImage("screenshots/12-paper-lab-crypto.png")
     }
 
     @Test fun paperEmpty() {

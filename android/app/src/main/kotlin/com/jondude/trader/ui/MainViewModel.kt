@@ -7,6 +7,7 @@ import com.jondude.trader.TraderApp
 import com.jondude.trader.core.Health
 import com.jondude.trader.core.LogSummary
 import com.jondude.trader.core.PaperActResponse
+import com.jondude.trader.core.PaperLabBook
 import com.jondude.trader.core.PaperScorecard
 import com.jondude.trader.core.PaperSnapshot
 import com.jondude.trader.core.PaperTrade
@@ -53,6 +54,14 @@ data class PaperState(
     val lastAct: PaperActResponse? = null,
 )
 
+/** One lab book opened from the scorecard (Playbook v7): fetched fresh each time it opens. */
+data class LabBookState(
+    val name: String? = null,
+    val book: PaperLabBook? = null,
+    val loading: Boolean = false,
+    val error: String? = null,
+)
+
 sealed interface ConnectionTest {
     data object Idle : ConnectionTest
     data object Testing : ConnectionTest
@@ -76,6 +85,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     private val _paper = MutableStateFlow(PaperState())
     val paper: StateFlow<PaperState> = _paper.asStateFlow()
+
+    private val _lab = MutableStateFlow(LabBookState())
+    val lab: StateFlow<LabBookState> = _lab.asStateFlow()
 
     private val _connection = MutableStateFlow<ConnectionTest>(ConnectionTest.Idle)
     val connection: StateFlow<ConnectionTest> = _connection.asStateFlow()
@@ -136,6 +148,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         _newRun.update { it.copy(strategies = emptyList(), health = null, connectError = null) }
         _liveLog.value = LiveLogState()
         _paper.value = PaperState()
+        _lab.value = LabBookState()
     }
 
     fun testConnection() {
@@ -267,6 +280,32 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Pull-to-refresh on the Paper tab: the same fetch, asked for again. */
     fun refreshPaper() = loadPaper()
+
+    /** Open a lab book from the scorecard: a fresh fetch every time it opens. */
+    fun openLabBook(name: String) {
+        _lab.value = LabBookState(name = name)
+        fetchLabBook()
+    }
+
+    /** Pull-to-refresh on a lab book: the same fetch, keeping what's on screen meanwhile. */
+    fun refreshLabBook() = fetchLabBook()
+
+    private fun fetchLabBook() {
+        val name = _lab.value.name ?: return
+        if (_lab.value.loading) return
+        _lab.update { it.copy(loading = true, error = null) }
+        viewModelScope.launch {
+            try {
+                val book = withContext(Dispatchers.IO) { c.nexus().paperLab(name) }
+                // A slow answer for a book the person has already left is dropped.
+                _lab.update { if (it.name == name) it.copy(book = book, loading = false) else it }
+            } catch (e: TraderException) {
+                _lab.update {
+                    if (it.name == name) it.copy(loading = false, error = e.message) else it
+                }
+            }
+        }
+    }
 
     /** One of the two deposit taps: $50 or $100 of fake money, nothing else can add funds. */
     fun deposit(amount: Int) {

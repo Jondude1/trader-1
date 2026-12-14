@@ -158,8 +158,113 @@ class PaperClientTest {
         assertEquals(0.0133, card.spyHold.returnPct, 1e-9)
     }
 
-    @Test fun `scorecard before the race starts parses with a null date`() {
+    @Test fun `scorecard parses the lab variants, crypto on its own base`() {
         val scorecardJson = """
+            {
+              "race_start_date": "2026-12-14",
+              "trading_days": 3,
+              "window_days": 60,
+              "real": {"value": 155.04, "return_pct": 0.0336},
+              "shadow": {"value": 150.10, "return_pct": 0.0007},
+              "spy_hold": {"value": 152.00, "return_pct": 0.0133},
+              "variants": [
+                {"name": "champion", "value": 150.10, "return_pct": 0.0007, "trades": 4,
+                 "win_rate": 0.5, "max_drawdown_pct": 0.01, "started_date": "2026-12-14",
+                 "eligible": false},
+                {"name": "crypto", "value": 80.50, "return_pct": 0.0733, "trades": 1,
+                 "win_rate": null, "max_drawdown_pct": 0.0, "started_date": "2026-12-14",
+                 "eligible": false}
+              ]
+            }
+        """.trimIndent()
+        val http = RoutingHttp(mapOf("/api/v1/paper/scorecard" to HttpResponse(200, scorecardJson)))
+        val card = client(http).paperScorecard()
+        assertEquals(2, card.variants.size)
+        val champion = card.variants[0]
+        assertEquals("champion", champion.name)
+        assertEquals(4, champion.trades)
+        assertEquals(0.5, champion.winRate!!, 1e-9)
+        val crypto = card.variants[1]
+        assertEquals("crypto", crypto.name)
+        assertEquals(80.50, crypto.value, 1e-9)
+        // The return is the server's, against the crypto book's own $75 base.
+        assertEquals(0.0733, crypto.returnPct, 1e-9)
+        assertNull(crypto.winRate)
+    }
+
+    private val labJson = """
+        {
+          "name": "crypto",
+          "cash": 20.0,
+          "value": 80.5,
+          "base": 75.0,
+          "return_pct": 0.0733,
+          "positions": [
+            {"ticker": "BTC-USD", "shares": 0.55, "avg_cost": 100.0, "price": 110.0,
+             "pnl_pct": 0.1, "stop_price": 95.0}
+          ],
+          "trades": [
+            {"id": "c1", "at": "2026-12-14T15:05:00Z", "action": "BUY", "ticker": "BTC-USD",
+             "shares": 0.55, "price": 100.5, "amount": 55.28,
+             "reason": "Bought by the system's crypto rules."}
+          ],
+          "day": {"buys_today": 1}
+        }
+    """.trimIndent()
+
+    @Test fun `lab book parses with its bitcoin, its stop and its trades`() {
+        val http = RoutingHttp(mapOf("/api/v1/paper/lab/crypto" to HttpResponse(200, labJson)))
+        val book = client(http).paperLab("crypto")
+        assertEquals("crypto", book.name)
+        assertEquals(20.0, book.cash, 1e-9)
+        assertEquals(80.5, book.value, 1e-9)
+        assertEquals(75.0, book.base, 1e-9)
+        assertEquals(0.0733, book.returnPct, 1e-9)
+        val p = book.positions.single()
+        assertEquals("BTC-USD", p.ticker)
+        assertEquals(95.0, p.stopPrice!!, 1e-9)
+        assertEquals(60.5, p.value, 1e-9) // derived: 0.55 shares at the live 110
+        assertEquals(5.5, p.pnl, 1e-9) // derived: 0.55 × (110 − 100)
+        assertEquals("Bought by the system's crypto rules.", book.trades.single().reason)
+        assertEquals(1, book.day.buysToday)
+    }
+
+    @Test fun `lab position without a stop parses with a null stop`() {
+        val json = """
+            {
+              "name": "tight", "cash": 60, "value": 100, "base": 100, "return_pct": 0,
+              "positions": [
+                {"ticker": "NVDA", "shares": 0.2, "avg_cost": 200, "price": 200,
+                 "pnl_pct": 0, "stop_price": null}
+              ],
+              "trades": [], "day": {"buys_today": 0}
+            }
+        """.trimIndent()
+        val http = RoutingHttp(mapOf("/api/v1/paper/lab/tight" to HttpResponse(200, json)))
+        val book = client(http).paperLab("tight")
+        assertNull(book.positions.single().stopPrice)
+        assertTrue(book.trades.isEmpty())
+    }
+
+    @Test fun `an unknown lab book surfaces the server's words`() {
+        val http = RoutingHttp(
+            mapOf(
+                "/api/v1/paper/lab/stranger" to
+                    HttpResponse(404, """{"error":"no lab book named stranger"}"""),
+            ),
+        )
+        val e = assertThrows(TraderException::class.java) { client(http).paperLab("stranger") }
+        assertEquals("No lab book named stranger", e.message)
+    }
+
+    @Test fun `lab book names read as titles`() {
+        assertEquals("Crypto", labBookTitle("crypto"))
+        assertEquals("Champion", labBookTitle("champion"))
+        assertEquals("Tight", labBookTitle("tight"))
+        assertEquals("", labBookTitle(""))
+    }
+
+    @Test fun `scorecard before the race starts parses with a null date`() {        val scorecardJson = """
             {
               "race_start_date": null, "trading_days": 0, "window_days": 60,
               "real": {"value": 0, "return_pct": 0},

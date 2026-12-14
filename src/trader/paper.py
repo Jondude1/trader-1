@@ -40,6 +40,11 @@ receiving half of every later deposit, where the other books are
 mirrored in full (the per-book ``mirror_fraction`` in the race
 bookkeeping). Its fills pay crypto-grade slippage per tier instead of
 the equity 5bp — see :func:`trader.session.crypto_slippage_bps`.
+
+Playbook v7 changes no trading at all: it opens the lab up to the app.
+:meth:`PaperAccount.lab_snapshot` serves one book in full — positions
+with their stops, its own trade log — so every line on the scorecard,
+the crypto book included, can be tapped open and read.
 """
 
 from __future__ import annotations
@@ -214,6 +219,77 @@ class PaperAccount:
         books: list[tuple[str, PaperAccount]] = [("champion", self.shadow())]
         books += [(name, self.variant_book(name)) for name in CHALLENGERS]
         return books
+
+    def lab_book(self, name: str) -> PaperAccount | None:
+        """The book behind a lab-view name, or None when the name is unknown.
+
+        ``champion`` is the signals-only shadow; the four challengers and
+        the crypto book answer to their scorecard ``variants`` names.
+        """
+        if name == "champion":
+            return self.shadow()
+        if name in CHALLENGERS:
+            return self.variant_book(name)
+        if name == CRYPTO_NAME:
+            return self.crypto_book()
+        return None
+
+    def lab_base(self, name: str) -> float:
+        """The return base a lab book is scored against (0 before the race).
+
+        The champion shares the race's own base — the start value plus
+        every deposit mirrored in since. Each variant's base is recorded
+        in the race bookkeeping when the book was seeded: the challengers
+        at the real account's then-value, the crypto book at its $75.
+        """
+        race = self.race_state()
+        if race is None:
+            return 0.0
+        if name == "champion":
+            return round(float(race["start_value"]) + float(race.get("deposits") or 0.0), 2)
+        info = (race.get("variants") or {}).get(name)
+        if not isinstance(info, dict):
+            return 0.0
+        return float(info.get("base") or 0.0)
+
+    def lab_snapshot(self, name: str, quotes: Mapping[str, float]) -> dict[str, Any] | None:
+        """One lab book in full, for the app's lab view; None for strangers.
+
+        The scorecard's one-line summary of a book, opened up: its cash
+        and total value at ``quotes``, its return against its own base,
+        its positions with the stop each one is judged against, its
+        newest 50 trades, and how many buys it has made today. Reading
+        it values the book exactly the way the scorecard read does.
+        """
+        book = self.lab_book(name)
+        if book is None:
+            return None
+        snap = book.snapshot(quotes)
+        detail = book.positions_detail()
+        positions = [
+            {
+                "ticker": pos["ticker"],
+                "shares": pos["shares"],
+                "avg_cost": pos["avg_cost"],
+                "price": pos["price"],
+                "pnl_pct": pos["pnl_pct"],
+                "stop_price": (detail.get(pos["ticker"]) or {}).get("stop_price"),
+            }
+            for pos in snap["positions"]
+        ]
+        base = self.lab_base(name)
+        value = float(snap["total_value"])
+        risk = book.state()["risk"]
+        return {
+            "name": name,
+            "cash": snap["cash"],
+            "value": value,
+            "base": round(base, 2),
+            "return_pct": round(value / base - 1.0, 4) if base > 0 else 0.0,
+            "positions": positions,
+            "trades": book.trades(50),
+            "day": {"buys_today": int(risk.get("buys_today") or 0)},
+        }
 
     # -- file handling ----------------------------------------------------
 
