@@ -18,6 +18,12 @@ Hermes involved, plus a SPY buy-and-hold line, so the three can be scored
 against each other over a 60-trading-day race (see :meth:`scorecard`).
 A :class:`PaperAccount` with ``section="shadow"`` reads and writes that
 book through exactly the same code as the real one.
+
+Playbook v4 adds the experiment lab: four more books under ``lab_<name>``
+sections, one per challenger profile in :mod:`trader.profiles`, seeded
+and deposit-mirrored exactly like the shadow. Each book also remembers
+its closed trades (for win rate) and a sampled value history (for max
+drawdown), which the scorecard's ``variants`` array reports.
 """
 
 from __future__ import annotations
@@ -34,6 +40,7 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from trader.profiles import CHALLENGERS, variant_section
 from trader.service import RequestError
 
 try:
@@ -64,6 +71,14 @@ DEPOSIT_AMOUNTS = (50.0, 100.0)
 
 #: Trading days in the Playbook v3 three-way race (see :meth:`PaperAccount.scorecard`).
 RACE_WINDOW_DAYS = 60
+
+#: A challenger becomes eligible for promotion only after this many race
+#: trading days (Playbook v4) — before that, the standings are mostly noise.
+PROMOTION_MIN_DAYS = 20
+
+#: Cap on each book's sampled value history; at a sample per touch this is
+#: many months of sessions, guardian ticks and scorecard reads.
+VALUE_HISTORY_CAP = 5000
 
 
 def slippage_bps() -> float:
@@ -119,6 +134,8 @@ def _seed() -> dict[str, Any]:
         "deposits_total": 0.0,
         "positions": {},
         "trades": [],
+        "closed": [],  # one {at, ticker, pnl} per sell fill (Playbook v4)
+        "value_history": [],  # total value sampled at each touch (Playbook v4)
         "last_session": None,
         "risk": dict(_RISK_SEED),
         "peak_value": None,  # the account's all-time high water mark
@@ -146,6 +163,20 @@ class PaperAccount:
     def shadow(self) -> PaperAccount:
         """The signals-only twin book that lives in the same state file."""
         return PaperAccount(self.path, section="shadow")
+
+    def variant_book(self, name: str) -> PaperAccount:
+        """One Playbook v4 challenger book (``lab_<name>``) in the same file."""
+        return PaperAccount(self.path, section=variant_section(name))
+
+    def lab_books(self) -> list[tuple[str, PaperAccount]]:
+        """Every book in the file after the real one: shadow, then challengers.
+
+        The loop's guardian and flatten iterate this so a new book joins
+        the shared machinery by existing, not by being named in the loop.
+        """
+        books: list[tuple[str, PaperAccount]] = [("champion", self.shadow())]
+        books += [(name, self.variant_book(name)) for name in CHALLENGERS]
+        return books
 
     # -- file handling ----------------------------------------------------
 
@@ -313,6 +344,16 @@ class PaperAccount:
                 raise RequestError(f"only {held:g} shares of {ticker} are held")
             count = min(count, held)
             proceeds = round(count * price, 2)
+            # A sell fill closes shares: its realized P/L against the
+            # position's average cost is what the scorecard's win rate
+            # counts (Playbook v4).
+            state["closed"].append(
+                {
+                    "at": now_et().isoformat(timespec="seconds"),
+                    "ticker": ticker,
+                    "pnl": round(proceeds - count * float(pos["avg_cost"]), 2),
+                }
+            )
             remaining = _round_shares(held - count)
             if remaining <= 0:
                 del state["positions"][ticker]
@@ -479,6 +520,27 @@ class PaperAccount:
                 self._save(state)
         return filled
 
+    def update_stop(self, ticker: str, stop_price: float) -> bool:
+        """Raise a position's stop to ``stop_price``; never lower it.
+
+        The runner profile's trailing ratchet (Playbook v4) is the only
+        caller: once a trade has earned the right to a higher stop, the
+        new stop is written to the book so sessions, the guardian and the
+        flatten all judge the position against the same number. Returns
+        True when the stop actually moved.
+        """
+        ticker = ticker.strip().upper()
+        with self._locked():
+            state = self._load()
+            pos = state["positions"].get(ticker)
+            if pos is None or pos.get("stop_price") is None:
+                return False
+            if stop_price <= float(pos["stop_price"]):
+                return False
+            pos["stop_price"] = round(float(stop_price), 4)
+            self._save(state)
+            return True
+
     def positions_detail(self) -> dict[str, dict[str, Any]]:
         """The raw positions, entry metadata and all, as stored."""
         return {t: dict(p) for t, p in self.state()["positions"].items()}
@@ -523,12 +585,50 @@ class PaperAccount:
             self._save(state)
             return True
 
+    def ensure_variants(self, start_value: float, now: datetime) -> list[str]:
+        """Seed any Playbook v4 challenger book that has not started yet.
+
+        Each challenger starts flat with ``start_value`` in virtual cash
+        — the real account's total value at the first v4 touch, the same
+        starting-line rule the race itself used — and its start date and
+        return base are recorded in the race bookkeeping. Runs at most
+        once per challenger; a no-op before the race starts. Returns the
+        names seeded by this call.
+        """
+        if not math.isfinite(start_value) or start_value < 0:
+            return []
+        seeded: list[str] = []
+        with self._locked():
+            state = self._load()
+            race = state.get("race")
+            if not isinstance(race, dict) or not race.get("start_date"):
+                return []
+            variants = race.setdefault("variants", {})
+            for name in CHALLENGERS:
+                if name in variants:
+                    continue
+                book = _seed()
+                book["cash"] = round(start_value, 2)
+                book["deposits_total"] = round(start_value, 2)
+                state[variant_section(name)] = book
+                variants[name] = {
+                    "started_date": now.astimezone(ET).date().isoformat(),
+                    "base": round(start_value, 2),
+                }
+                seeded.append(name)
+            if seeded:
+                self._save(state)
+            return seeded
+
     def mirror_deposit(self, amount: float, spy_price: float | None) -> None:
         """Mirror a real deposit into the shadow book and the SPY line.
 
         The shadow gets the same virtual cash; the SPY line buys the
         same dollars of SPY at the day's price. A no-op before the race
-        starts (that deposit is inside the race's starting value).
+        starts (that deposit is inside the race's starting value). Every
+        started Playbook v4 challenger book is mirrored too, and its
+        return base grows by the same amount, so no line is diluted or
+        flattered by money arriving mid-race.
         """
         with self._locked():
             state = self._load()
@@ -541,6 +641,13 @@ class PaperAccount:
             shadow["cash"] = round(float(shadow["cash"]) + amount, 2)
             shadow["deposits_total"] = round(float(shadow["deposits_total"]) + amount, 2)
             state["shadow"] = shadow
+            for name, info in (race.get("variants") or {}).items():
+                book = state.get(variant_section(name))
+                if not isinstance(book, dict) or "cash" not in book:
+                    continue
+                book["cash"] = round(float(book["cash"]) + amount, 2)
+                book["deposits_total"] = round(float(book["deposits_total"]) + amount, 2)
+                info["base"] = round(float(info.get("base") or 0.0) + amount, 2)
             race["deposits"] = round(float(race.get("deposits") or 0.0) + amount, 2)
             if spy_price is not None and math.isfinite(spy_price) and spy_price > 0:
                 race["spy_shares"] = round(
@@ -562,6 +669,49 @@ class PaperAccount:
                 days.append(day)
                 self._save(state)
 
+    @staticmethod
+    def _max_drawdown(history: list[float]) -> float:
+        """The worst peak-to-trough fall in a value series, as a fraction."""
+        peak = 0.0
+        worst = 0.0
+        for value in history:
+            peak = max(peak, float(value))
+            if peak > 0:
+                worst = max(worst, (peak - float(value)) / peak)
+        return round(worst, 4)
+
+    @staticmethod
+    def _win_rate(closed: list[Mapping[str, Any]]) -> float | None:
+        """The share of closed trades that made money; None before any close."""
+        if not closed:
+            return None
+        wins = sum(1 for c in closed if float(c.get("pnl") or 0.0) > 0)
+        return round(wins / len(closed), 4)
+
+    def _variant_line(
+        self,
+        name: str,
+        book: PaperAccount,
+        quotes: Mapping[str, float],
+        base: float,
+        *,
+        started_date: str | None,
+        eligible: bool,
+    ) -> dict[str, Any]:
+        """One scorecard variants entry: a book's lab report card."""
+        state = book.state()
+        value = float(book.snapshot(quotes)["total_value"])
+        return {
+            "name": name,
+            "value": round(value, 2),
+            "return_pct": round(value / base - 1.0, 4) if base > 0 else 0.0,
+            "trades": len(state["trades"]),
+            "win_rate": self._win_rate(state["closed"]),
+            "max_drawdown_pct": self._max_drawdown([float(v) for v in state["value_history"]]),
+            "started_date": started_date,
+            "eligible": eligible,
+        }
+
     def scorecard(self, quotes: Mapping[str, float]) -> dict[str, Any]:
         """The race as it stands: three lines, one starting line, % returns.
 
@@ -569,6 +719,16 @@ class PaperAccount:
         the starting value plus every deposit mirrored in since — so a
         deposit lifts all three lines' bases equally and the race stays
         fair. Before the race starts the lines read zero.
+
+        Playbook v4 adds ``variants``: the same report card for the
+        signals-only shadow (as ``champion``) and each challenger book —
+        value and return against its own base (its seed plus the deposits
+        mirrored in since it started), trade count, win rate, and max
+        drawdown from its sampled value history. A challenger is
+        ``eligible`` for promotion only once the race is at least
+        :data:`PROMOTION_MIN_DAYS` trading days old *and* it is beating
+        the champion shadow *and* its drawdown is no worse — and even
+        then nothing promotes it but Jon.
         """
         race = self.race_state()
         if race is None:
@@ -580,6 +740,7 @@ class PaperAccount:
                 "real": dict(empty),
                 "shadow": dict(empty),
                 "spy_hold": dict(empty),
+                "variants": [],
             }
         base = float(race["start_value"]) + float(race.get("deposits") or 0.0)
         real_value = float(self.snapshot(quotes)["total_value"])
@@ -596,13 +757,43 @@ class PaperAccount:
                 "return_pct": round(value / base - 1.0, 4) if base > 0 else 0.0,
             }
 
+        trading_days = len(race.get("session_days") or [])
+        champion = self._variant_line(
+            "champion",
+            self.shadow(),
+            quotes,
+            base,
+            started_date=race["start_date"],
+            eligible=False,  # the champion is the bar, not a candidate
+        )
+        variants = [champion]
+        for name in CHALLENGERS:
+            info = (race.get("variants") or {}).get(name) or {}
+            variant_base = float(info.get("base") or 0.0)
+            entry = self._variant_line(
+                name,
+                self.variant_book(name),
+                quotes,
+                variant_base,
+                started_date=info.get("started_date"),
+                eligible=False,
+            )
+            entry["eligible"] = bool(
+                trading_days >= PROMOTION_MIN_DAYS
+                and variant_base > 0
+                and float(entry["return_pct"]) > float(champion["return_pct"])
+                and float(entry["max_drawdown_pct"]) <= float(champion["max_drawdown_pct"])
+            )
+            variants.append(entry)
+
         return {
             "race_start_date": race["start_date"],
-            "trading_days": len(race.get("session_days") or []),
+            "trading_days": trading_days,
             "window_days": RACE_WINDOW_DAYS,
             "real": line(real_value),
             "shadow": line(shadow_value),
             "spy_hold": line(spy_value),
+            "variants": variants,
         }
 
     # -- reads --------------------------------------------------------------
@@ -657,6 +848,15 @@ class PaperAccount:
                 positions_value += value
             cash = round(float(state["cash"]), 2)
             total_value = round(cash + positions_value, 2)
+            # Section books (the shadow, the lab) sample their value at
+            # every touch — a session, a guardian tick, a scorecard read —
+            # so the scorecard can draw each variant's peak-to-trough
+            # drawdown (Playbook v4). The real book is not sampled.
+            if self.section is not None:
+                history = state["value_history"]
+                history.append(total_value)
+                del history[:-VALUE_HISTORY_CAP]
+                changed = True
             # Every snapshot maintains the risk bookkeeping: the first
             # valuation of a day fixes its start value, and the peak
             # tracks the high water mark the drawdown breakers read.
