@@ -68,6 +68,16 @@ exactly as they do before Hermes. Every gate after the consensus
 necessary, never sufficient. While ``panel_mode`` is on, the loop stops
 running automatic real-book sessions and leaves them to the panel; the
 guardian, the flatten and the mechanical books carry on unchanged.
+
+Playbook v6 adds the crypto challenger (see :mod:`trader.paper`): one
+more book trading BTC, ETH and six altcoins around the clock under
+:func:`run_crypto_session` — the champion gates and sizing on crypto
+signals, its own breakers, and no end-of-day flatten, because the
+market never closes. Its fills pay per-tier slippage instead of the
+equity 5bp, and the altcoins run Jon's tight exit rules: a hard stop
+6% under entry and a trailing stop 4% under the position's peak,
+checked by the same guardian cadence — now around the clock while a
+crypto position is open.
 """
 
 from __future__ import annotations
@@ -91,7 +101,15 @@ from trader.paper import (
 )
 from trader.profiles import CHALLENGERS, CHAMPION, Profile
 from trader.service import RequestError
-from trader.signals import build_signals, qualified_candidates, vetoed_candidates
+from trader.signals import (
+    CRYPTO_MAJORS,
+    CRYPTO_UNIVERSE,
+    build_crypto_signals,
+    build_signals,
+    crypto_qualified_candidates,
+    qualified_candidates,
+    vetoed_candidates,
+)
 
 ET = ZoneInfo("America/New_York")
 
@@ -158,6 +176,28 @@ TIME_REASON = "Sold by the system's 90-minute time stop"
 FLATTEN_REASON = "Sold by the system's end-of-day flatten rule"
 DAILY_LOSS_REASON = "Sold by the system's daily-loss flatten rule"
 
+# -- the Playbook v6 crypto tiers ---------------------------------------------
+# Jon's order: altcoins "can shoot up quickly", so they get tight rules —
+# the moment one starts sliding, the system is out. Majors keep the
+# champion exits; only their fills cost more than an equity's.
+
+#: Slippage per side on the crypto majors (BTC, ETH).
+CRYPTO_MAJOR_SLIPPAGE_BPS = 50.0
+#: Slippage per side on the altcoins — thinner books, wider spreads.
+CRYPTO_ALT_SLIPPAGE_BPS = 150.0
+#: An altcoin is sold outright at this fraction of its entry price.
+ALT_HARD_STOP_FRACTION = 0.94
+#: An altcoin is sold once it slides to this fraction of its peak price.
+ALT_TRAIL_FRACTION = 0.96
+#: An altcoin that has not reached +1R within this many minutes is sold.
+ALT_TIME_STOP_MIN = 60
+
+ALT_STOP_REASON = "Sold by the system's altcoin hard stop"
+ALT_TRAIL_REASON = "Sold by the system's altcoin trailing stop"
+ALT_VWAP_REASON = "Sold by the system's altcoin VWAP rule"
+ALT_TARGET_REASON = "Sold by the system's altcoin profit target"
+ALT_TIME_REASON = "Sold by the system's altcoin 60-minute time stop"
+
 _RULE_LABELS = {
     "stop": "the stop-loss rule",
     "vwap": "the VWAP rule",
@@ -165,10 +205,33 @@ _RULE_LABELS = {
     "time": "the 90-minute time stop",
     "flatten": "the end-of-day flatten rule",
     "daily_loss": "the daily-loss flatten rule",
+    "alt_stop": "the altcoin hard stop",
+    "alt_trailing": "the altcoin trailing stop",
+    "alt_vwap": "the altcoin VWAP rule",
+    "alt_target": "the altcoin profit target",
+    "alt_time": "the altcoin 60-minute time stop",
 }
 
 #: An injected signal builder for tests: (tickers, now) -> signal snapshots.
 SignalsFn = Callable[[list[str], datetime], Mapping[str, Mapping[str, Any]]]
+
+#: How one fill is priced: (action, ticker, quote) -> the price paid.
+FillFn = Callable[[str, str, float], float]
+
+
+def crypto_slippage_bps(ticker: str) -> float:
+    """The per-side slippage for a crypto ticker: 50bp majors, 150bp alts."""
+    return CRYPTO_MAJOR_SLIPPAGE_BPS if ticker in CRYPTO_MAJORS else CRYPTO_ALT_SLIPPAGE_BPS
+
+
+def _equity_fill(action: str, ticker: str, quote: float) -> float:
+    """An equity fill: the flat configured cost, whatever the ticker."""
+    return fill_price(action, quote)
+
+
+def _crypto_fill(action: str, ticker: str, quote: float) -> float:
+    """A crypto fill: the ticker's tier cost (see :func:`crypto_slippage_bps`)."""
+    return fill_price(action, quote, crypto_slippage_bps(ticker))
 
 
 def next_session_after(now: datetime) -> datetime:
@@ -339,19 +402,23 @@ def flatten_positions(
     rule: str = "flatten",
     stop_out: bool = False,
     mark_day_done: bool = False,
+    fill_fn: FillFn | None = None,
 ) -> list[dict[str, Any]]:
     """Sell everything held at ``quotes``; returns the exit records.
 
     This is code, not a decision: the 15:55 close-out, the -3% daily-loss
     flatten and the ``trader paper flatten`` command all land here.
+    ``fill_fn`` prices the fills (the crypto book passes its per-tier
+    pricer); the default is the equity fill.
     """
+    fill = fill_fn if fill_fn is not None else _equity_fill
     exits: list[dict[str, Any]] = []
     for ticker in account.held_tickers():
         price = quotes.get(ticker)
         if price is None:
             continue
         try:
-            trade = account.sell(ticker, "all", fill_price("sell", price), reason)
+            trade = account.sell(ticker, "all", fill("sell", ticker, price), reason)
         except RequestError:  # pragma: no cover - held a moment ago
             continue
         if stop_out:
@@ -419,6 +486,7 @@ def _code_exits(
     quotes: Mapping[str, float],
     now: datetime,
     profile: Profile = CHAMPION,
+    fill_fn: FillFn | None = None,
 ) -> list[dict[str, Any]]:
     """The mechanical exits, evaluated for every position before Hermes.
 
@@ -428,8 +496,10 @@ def _code_exits(
     sweep judges against the same number), then the position is sold
     at the slipped price. A stop-loss exit also bans the ticker for
     the rest of the day. Shared by full sessions and by the guardian's
-    five-minute sweeps (Playbook v3).
+    five-minute sweeps (Playbook v3). ``fill_fn`` prices the fills; the
+    default is the equity fill.
     """
+    fill = fill_fn if fill_fn is not None else _equity_fill
     exits: list[dict[str, Any]] = []
     for ticker, pos in sorted(account.positions_detail().items()):
         price = quotes.get(ticker)
@@ -442,7 +512,7 @@ def _code_exits(
         if rule is None or reason is None:
             continue
         try:
-            trade = account.sell(ticker, "all", fill_price("sell", price), reason)
+            trade = account.sell(ticker, "all", fill("sell", ticker, price), reason)
         except RequestError:  # pragma: no cover - held a moment ago
             continue
         if rule == "stop":
@@ -1056,6 +1126,7 @@ def guardian_check(
     signals_fn: SignalsFn | None = None,
     now: datetime | None = None,
     profile: Profile = CHAMPION,
+    fill_fn: FillFn | None = None,
 ) -> list[dict[str, Any]]:
     """One code-only exit sweep over a single book (real, shadow, or lab).
 
@@ -1064,8 +1135,10 @@ def guardian_check(
     book's profile — but it never asks Hermes, never buys, and never
     writes a session record: its exits show up in the book's trade log
     with their mechanical reasons, and nowhere else. Returns the trades
-    that filled.
+    that filled. ``fill_fn`` prices the fills; the default is the
+    equity fill.
     """
+    fill = fill_fn if fill_fn is not None else _equity_fill
     now = now or now_et()
     if not account.state()["positions"]:
         return []
@@ -1078,13 +1151,274 @@ def guardian_check(
         return []
     if risk["day_pnl_pct"] <= DAY_FLATTEN_PNL:
         exits = flatten_positions(
-            account, quotes, reason=DAILY_LOSS_REASON, rule="daily_loss", stop_out=True
+            account,
+            quotes,
+            reason=DAILY_LOSS_REASON,
+            rule="daily_loss",
+            stop_out=True,
+            fill_fn=fill,
         )
         account.block_buys_today()
         return [e["trade"] for e in exits]
     signals = signals_fn(tickers, now) if signals_fn is not None else build_signals(tickers, now)
-    exits = _code_exits(account, signals, quotes, now, profile)
+    exits = _code_exits(account, signals, quotes, now, profile, fill_fn=fill)
     return [e["trade"] for e in exits]
+
+
+def _alt_exit_decision(
+    ticker: str,
+    pos: Mapping[str, Any],
+    price: float | None,
+    signals: Mapping[str, Mapping[str, Any]],
+    now: datetime,
+) -> tuple[str | None, str | None, float] | None:
+    """One altcoin position's tight exit evaluation: (rule, reason, peak).
+
+    Jon's order for the altcoins: as soon as one starts sliding, sell.
+    The rules, in order: the **hard stop** — price at or below 94% of
+    the entry price, out whatever the path was; the **trailing slide
+    stop** — price at or below 96% of the best price since entry (the
+    peak is the third element, computed here and persisted by the
+    caller at every evaluation, exit or not, so the ratchet survives
+    restarts); the VWAP loss, as the champion's; the +2R profit target;
+    and a 60-minute time stop for a trade that has not reached +1R.
+    ``rule`` and ``reason`` are None when no exit has been earned.
+    Returns None only when the position lacks the metadata (or the
+    price) to judge it at all.
+    """
+    entry, rps = pos.get("entry_price"), pos.get("risk_per_share")
+    if entry is None or rps is None or price is None:
+        return None
+    entry, rps = float(entry), float(rps)
+    peak = max(float(pos.get("peak_price") or entry), price)
+    if price <= entry * ALT_HARD_STOP_FRACTION:
+        return "alt_stop", ALT_STOP_REASON, peak
+    if price <= peak * ALT_TRAIL_FRACTION:
+        return "alt_trailing", ALT_TRAIL_REASON, peak
+    vwap_now = signals.get(ticker, {}).get("vwap")
+    entry_vwap = pos.get("entry_vwap")
+    if (
+        entry_vwap is not None
+        and entry > float(entry_vwap)
+        and vwap_now is not None
+        and price < float(vwap_now)
+    ):
+        return "alt_vwap", ALT_VWAP_REASON, peak
+    if price >= entry + CHAMPION.target_r * rps:
+        return "alt_target", ALT_TARGET_REASON, peak
+    if _held_minutes(pos, now) >= ALT_TIME_STOP_MIN and price - entry < rps:
+        return "alt_time", ALT_TIME_REASON, peak
+    return None, None, peak
+
+
+def _crypto_code_exits(
+    book: PaperAccount,
+    signals: Mapping[str, Mapping[str, Any]],
+    quotes: Mapping[str, float],
+    now: datetime,
+) -> list[dict[str, Any]]:
+    """The crypto book's mechanical exits, majors and altcoins alike.
+
+    Majors are judged by the champion evaluation (:func:`_exit_decision`
+    under the champion profile — same stops, same reasons); altcoins by
+    the tight rules (:func:`_alt_exit_decision`), with the position's
+    peak persisted at every evaluation so the trailing stop ratchets
+    across sweeps and restarts. Fills pay the ticker's tier cost, and a
+    stop exit — champion or altcoin — bans the ticker for the rest of
+    the Eastern day.
+    """
+    exits: list[dict[str, Any]] = []
+    for ticker, pos in sorted(book.positions_detail().items()):
+        price = quotes.get(ticker)
+        if price is None:
+            continue
+        if ticker in CRYPTO_MAJORS:
+            evaluation = _exit_decision(ticker, pos, price, signals, now, CHAMPION)
+            if evaluation is None:
+                continue
+            rule, reason, _stop = evaluation
+        else:
+            evaluation = _alt_exit_decision(ticker, pos, price, signals, now)
+            if evaluation is None:
+                continue
+            rule, reason, peak = evaluation
+            book.update_peak(ticker, peak)
+        if rule is None or reason is None:
+            continue
+        try:
+            trade = book.sell(ticker, "all", _crypto_fill("sell", ticker, price), reason)
+        except RequestError:  # pragma: no cover - held a moment ago
+            continue
+        if rule in ("stop", "alt_stop", "alt_trailing"):
+            book.note_stop_out(ticker)
+        exits.append({"ticker": ticker, "rule": rule, "trade": trade})
+    return exits
+
+
+def crypto_guardian_check(
+    book: PaperAccount,
+    *,
+    quotes_fn: Callable[[list[str]], dict[str, dict[str, float | None]]] = get_quote_details,
+    signals_fn: SignalsFn | None = None,
+    now: datetime | None = None,
+) -> list[dict[str, Any]]:
+    """One code-only exit sweep over the crypto book (Playbook v6).
+
+    The equity guardian's shape on the crypto book: the book's own -3%
+    Eastern-day flatten first (at crypto fill costs), then the tiered
+    code exits. It runs around the clock — the crypto market never
+    closes, so neither does its stop-watching. Never buys, never writes
+    a session record. Returns the trades that filled.
+    """
+    now = now or now_et()
+    if not book.state()["positions"]:
+        return []
+    tickers = sorted(book.state()["positions"])
+    details = quotes_fn(tickers)
+    quotes = prices_from_details(details)
+    snapshot = book.snapshot(quotes)
+    risk = _risk_view(book.state(), float(snapshot["total_value"]))
+    if risk["halted"]:
+        return []
+    if risk["day_pnl_pct"] <= DAY_FLATTEN_PNL:
+        exits = flatten_positions(
+            book,
+            quotes,
+            reason=DAILY_LOSS_REASON,
+            rule="daily_loss",
+            stop_out=True,
+            fill_fn=_crypto_fill,
+        )
+        book.block_buys_today()
+        return [e["trade"] for e in exits]
+    signals = (
+        signals_fn(tickers, now) if signals_fn is not None else build_crypto_signals(tickers, now)
+    )
+    exits = _crypto_code_exits(book, signals, quotes, now)
+    return [e["trade"] for e in exits]
+
+
+def run_crypto_session(
+    account: PaperAccount,
+    *,
+    quotes_fn: Callable[[list[str]], dict[str, dict[str, float | None]]] = get_quote_details,
+    signals_fn: SignalsFn | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """One mechanical session on the crypto book (Playbook v6).
+
+    The mechanical equity session's shape on a market that never
+    closes: the book is seeded on first sight (see
+    :meth:`PaperAccount.ensure_crypto`), valued on the crypto signals'
+    own prices, judged by its own breakers — a -3% Eastern day flattens
+    the book, -2% blocks new buys, a stopped-out coin is banned for the
+    day, a 20% peak drawdown halts it — and then it buys the top-ranked
+    qualified candidate under the champion gates and sizing, at the
+    ticker's tier fill cost. Altcoin buys are sized against the tight
+    hard stop (entry x 0.94), not the entry VWAP. There is no 15:55
+    flatten and no Hermes: nothing here sleeps, and neither does the
+    market. Returns ``{"trades": [...]}``.
+    """
+    now = now or now_et()
+    if account.race_state() is None:
+        return {"trades": []}
+    account.ensure_crypto(now)
+    book = account.crypto_book()
+    state = book.state()
+    tickers = list(dict.fromkeys([*CRYPTO_UNIVERSE, *sorted(state["positions"])]))
+    details = quotes_fn(tickers)
+    quotes = prices_from_details(details)
+    signals_map: Mapping[str, Mapping[str, Any]] = (
+        signals_fn(tickers, now) if signals_fn is not None else build_crypto_signals(tickers, now)
+    )
+    for ticker, sig in signals_map.items():
+        if sig.get("price") is not None:
+            quotes[ticker] = float(sig["price"])
+    snapshot = book.snapshot(quotes)
+    risk = _risk_view(book.state(), float(snapshot["total_value"]))
+
+    def done(
+        note: str, trades: list[dict[str, Any]], exits: list[dict[str, Any]]
+    ) -> dict[str, Any]:
+        book.record_session(
+            note,
+            len(trades),
+            qualified=[c["ticker"] for c in crypto_qualified_candidates(signals_map)],
+            vetoed=[],
+            code_exits=_exit_records(exits),
+        )
+        return {"trades": trades}
+
+    if risk["halted"] or risk["drawdown_pct"] >= HALT_DRAWDOWN:
+        if not risk["halted"]:
+            book.set_halted()
+        return {"trades": []}
+    if snapshot["cash"] <= 0 and not snapshot["positions"]:
+        return {"trades": []}
+
+    if risk["day_pnl_pct"] <= DAY_FLATTEN_PNL:
+        exits = flatten_positions(
+            book,
+            quotes,
+            reason=DAILY_LOSS_REASON,
+            rule="daily_loss",
+            stop_out=True,
+            fill_fn=_crypto_fill,
+        )
+        book.block_buys_today()
+        return done(DAILY_LOSS_NOTE, [e["trade"] for e in exits], exits)
+
+    exits = _crypto_code_exits(book, signals_map, quotes, now)
+    if exits:
+        snapshot = book.snapshot(quotes)
+        risk = _risk_view(book.state(), float(snapshot["total_value"]))
+        if risk["day_pnl_pct"] <= DAY_FLATTEN_PNL and snapshot["positions"]:
+            more = flatten_positions(
+                book,
+                quotes,
+                reason=DAILY_LOSS_REASON,
+                rule="daily_loss",
+                stop_out=True,
+                fill_fn=_crypto_fill,
+            )
+            exits += more
+            book.block_buys_today()
+            return done(DAILY_LOSS_NOTE, [e["trade"] for e in exits], exits)
+    if risk["day_pnl_pct"] <= DAY_BLOCK_BUYS_PNL and not risk["buys_blocked"]:
+        book.block_buys_today()
+        risk = {**risk, "buys_blocked": True}
+
+    candidates = crypto_qualified_candidates(signals_map)
+    trades = [e["trade"] for e in exits]
+    note = "Crypto: no qualified candidate to buy."
+    if candidates:
+        top = dict(candidates[0])
+        if top["ticker"] not in CRYPTO_MAJORS:
+            quote = quotes.get(top["ticker"])
+            if quote is not None:
+                fill = _crypto_fill("buy", top["ticker"], float(quote))
+                top["stop_price"] = round(fill * ALT_HARD_STOP_FRACTION, 4)
+        decision = {
+            "action": "buy",
+            "ticker": top["ticker"],
+            "amount_usd": None,
+            "reason": "Crypto: the top qualified candidate, taken without Hermes.",
+        }
+        executed, _skipped = _execute(
+            book,
+            [decision],
+            quotes,
+            snapshot,
+            {top["ticker"]: top},
+            risk,
+            now,
+            profile=CHAMPION,
+            fill_fn=_crypto_fill,
+        )
+        trades += executed
+        if executed:
+            note = f"Crypto: bought {top['ticker']}, the top qualified candidate."
+    return done(note, trades, exits)
 
 
 def _execute(
@@ -1097,6 +1431,7 @@ def _execute(
     now: datetime,
     *,
     profile: Profile = CHAMPION,
+    fill_fn: FillFn | None = None,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """Fill decisions under the Playbook v2 gates, in order.
 
@@ -1104,7 +1439,11 @@ def _execute(
     candidate, fit the position and daily-buy limits, not be stopped out
     or blocked by the daily loss breaker — and is sized by code from the
     profile's risk budget, with any suggested amount acting only as a cap.
+    A candidate may carry a ``stop_price`` of its own (the crypto
+    altcoins' hard stop), which then replaces the entry-VWAP stop for
+    sizing. ``fill_fn`` prices the fills; the default is the equity fill.
     """
+    fill = fill_fn if fill_fn is not None else _equity_fill
     total = float(snapshot["total_value"])
     cash = float(snapshot["cash"])
     invested = float(snapshot["positions_value"])
@@ -1142,7 +1481,7 @@ def _execute(
                 skipped.append(f"{ticker} (only {held[ticker]:g} shares held)")
                 continue
             try:
-                trade = account.sell(ticker, want, fill_price("sell", price), d["reason"])
+                trade = account.sell(ticker, want, fill("sell", ticker, price), d["reason"])
             except RequestError as exc:
                 skipped.append(f"{ticker} ({exc})")
                 continue
@@ -1177,6 +1516,9 @@ def _execute(
             continue
         vwap = cand.get("vwap")
         stop = float(vwap) if vwap is not None else round(price * 0.99, 4)
+        stop_override = cand.get("stop_price")
+        if stop_override is not None:
+            stop = float(stop_override)
         if stop >= price:
             stop = round(price * 0.99, 4)
         risk_per_share = price - stop
@@ -1196,7 +1538,7 @@ def _execute(
             trade = account.buy(
                 ticker,
                 amount,
-                fill_price("buy", price),
+                fill("buy", ticker, price),
                 d["reason"],
                 stop_price=stop,
                 entry_vwap=float(vwap) if vwap is not None else None,
@@ -1242,18 +1584,46 @@ def _positions_open(account: PaperAccount) -> bool:
     return any(book.held_tickers() for _name, book in account.lab_books())
 
 
+def _crypto_positions_open(account: PaperAccount) -> bool:
+    """True when the crypto book holds a position (Playbook v6)."""
+    if account.race_state() is None:
+        return False
+    return bool(account.crypto_book().held_tickers())
+
+
+def next_crypto_tick_after(now: datetime) -> datetime:
+    """The next 30-minute crypto tick strictly after ``now`` (Eastern).
+
+    The crypto book's sessions sit on the clock's :00/:30 marks, around
+    the clock — the market never closes, so neither does the cadence.
+    """
+    now = now.astimezone(ET)
+    tick = now.replace(minute=(now.minute // 30) * 30, second=0, microsecond=0)
+    if tick <= now:
+        tick += timedelta(minutes=30)
+    return tick
+
+
+def crypto_tick_at(now: datetime) -> datetime:
+    """The crypto tick at or just before ``now``: its 30-minute slot start."""
+    now = now.astimezone(ET)
+    return now.replace(minute=(now.minute // 30) * 30, second=0, microsecond=0)
+
+
 def next_wake(account: PaperAccount, now: datetime) -> datetime:
     """When the loop should next wake, given the account and the clock.
 
-    The earliest of: the next session slot, the 15:55 flatten, and —
-    while the market is open and any position is open in either book —
-    the next five-minute guardian tick. A flatten already due wakes
-    immediately.
+    The earliest of: the next session slot, the 15:55 flatten, the next
+    crypto tick (Playbook v6: every 30 minutes around the clock), and —
+    while any position is open — the next five-minute guardian tick:
+    for equity positions only while the market is open, but for a
+    crypto position at any hour, because that market never closes. A
+    flatten already due wakes immediately.
     """
     now = now.astimezone(ET)
     if _flatten_due(account, now):
         return now
-    wakes = [next_session_after(now)]
+    wakes = [next_session_after(now), next_crypto_tick_after(now)]
     if now.weekday() < 5:
         flat_at = now.replace(
             hour=FLATTEN_TIME.hour, minute=FLATTEN_TIME.minute, second=0, microsecond=0
@@ -1262,6 +1632,8 @@ def next_wake(account: PaperAccount, now: datetime) -> datetime:
             wakes.append(flat_at)
         if market_open(now) and now.time() < FLATTEN_TIME and _positions_open(account):
             wakes.append(now + GUARDIAN_INTERVAL)
+    if _crypto_positions_open(account):
+        wakes.append(now + GUARDIAN_INTERVAL)
     return min(wakes)
 
 
@@ -1317,11 +1689,20 @@ def run_loop(  # pragma: no cover - blocks forever, like serve
     session record. While panel mode is on (Playbook v5), a slot runs
     only the mechanical books via :func:`run_scheduled_slot`; the real
     book's sessions are the panel's to convene.
+
+    Playbook v6 adds the crypto cadence alongside all of that, never
+    instead of it: a crypto session every 30 minutes around the clock,
+    and guardian sweeps covering the crypto book whenever it holds a
+    position — so outside equity hours the loop still wakes at least
+    every five minutes while a crypto position is open. The 15:55
+    flatten never touches the crypto book.
     """
     fired: set[str] = set()
+    crypto_fired: set[str] = set()
     last_guardian: datetime | None = None
     print(
         "trader paper loop: sessions every 30 minutes, 9:30-16:00 ET, Mon-Fri; "
+        "crypto sessions every 30 minutes around the clock; "
         "guardian exit checks every 5 minutes while positions are open; flatten at 15:55",
         flush=True,
     )
@@ -1361,18 +1742,37 @@ def run_loop(  # pragma: no cover - blocks forever, like serve
                         flush=True,
                     )
                 continue
-        if (
-            market_open(now)
-            and now.time() < FLATTEN_TIME
-            and _positions_open(account)
-            and (last_guardian is None or now - last_guardian >= timedelta(minutes=4))
-        ):
-            trades = guardian_check(account, quotes_fn=quotes_fn, signals_fn=signals_fn, now=now)
-            for name, book in account.lab_books():
-                profile = CHAMPION if name == "champion" else CHALLENGERS[name]
-                trades += guardian_check(
-                    book, quotes_fn=quotes_fn, signals_fn=signals_fn, now=now, profile=profile
+        tick = crypto_tick_at(now)
+        tick_key = f"crypto:{tick.isoformat()}"
+        if tick_key not in crypto_fired:
+            crypto_fired.add(tick_key)
+            result = run_crypto_session(account, quotes_fn=quotes_fn, now=now)
+            if result["trades"]:
+                print(
+                    f"[{now.isoformat(timespec='seconds')}] crypto session: "
+                    f"{len(result['trades'])} trade(s)",
+                    flush=True,
                 )
+            continue
+        equity_guardian = (
+            market_open(now) and now.time() < FLATTEN_TIME and _positions_open(account)
+        )
+        crypto_open = _crypto_positions_open(account)
+        if (equity_guardian or crypto_open) and (
+            last_guardian is None or now - last_guardian >= timedelta(minutes=4)
+        ):
+            trades: list[dict[str, Any]] = []
+            if equity_guardian:
+                trades += guardian_check(
+                    account, quotes_fn=quotes_fn, signals_fn=signals_fn, now=now
+                )
+                for name, book in account.lab_books():
+                    profile = CHAMPION if name == "champion" else CHALLENGERS[name]
+                    trades += guardian_check(
+                        book, quotes_fn=quotes_fn, signals_fn=signals_fn, now=now, profile=profile
+                    )
+            if crypto_open:
+                trades += crypto_guardian_check(account.crypto_book(), quotes_fn=quotes_fn, now=now)
             last_guardian = now
             if trades:
                 print(

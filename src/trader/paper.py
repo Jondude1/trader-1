@@ -30,6 +30,16 @@ level of the file. While it is on, the loop leaves the real book's
 sessions to an external panel cycle (see :mod:`trader.session`); panel
 sessions store their votes and consensus outcomes in the session record,
 under the same kept-in-the-file rule as the other Playbook extras.
+
+Playbook v6 adds the crypto challenger: one more book, under
+``lab_crypto``, trading BTC, ETH and six altcoins around the clock on
+the same champion gates, adapted to a market that never closes. By
+Jon's order its stake is a split of the pot — seeded once at
+:data:`CRYPTO_SEED` ($75, half of the $150 the lab started with) and
+receiving half of every later deposit, where the other books are
+mirrored in full (the per-book ``mirror_fraction`` in the race
+bookkeeping). Its fills pay crypto-grade slippage per tier instead of
+the equity 5bp — see :func:`trader.session.crypto_slippage_bps`.
 """
 
 from __future__ import annotations
@@ -82,6 +92,16 @@ RACE_WINDOW_DAYS = 60
 #: trading days (Playbook v4) — before that, the standings are mostly noise.
 PROMOTION_MIN_DAYS = 20
 
+#: The Playbook v6 crypto challenger's name, state section and economics.
+#: Its stake is a split of the pot by Jon's order: seeded once at $75 —
+#: half of the $150 the lab started with — and thereafter receiving half
+#: of each deposit the real account receives, where every other book is
+#: mirrored in full.
+CRYPTO_NAME = "crypto"
+CRYPTO_SECTION = "lab_crypto"
+CRYPTO_SEED = 75.0
+CRYPTO_MIRROR_FRACTION = 0.5
+
 #: Cap on each book's sampled value history; at a sample per touch this is
 #: many months of sessions, guardian ticks and scorecard reads.
 VALUE_HISTORY_CAP = 5000
@@ -99,14 +119,18 @@ def slippage_bps() -> float:
         return 5.0
 
 
-def fill_price(action: str, quote: float) -> float:
+def fill_price(action: str, quote: float, bps: float | None = None) -> float:
     """The effective fill price for a quote: worse than the quote by the cost.
 
     Buys pay ``quote * (1 + c)`` and sells receive ``quote * (1 - c)``,
     with ``c`` the slippage fraction. Decisions are always evaluated
-    against the quote; only the fill moves.
+    against the quote; only the fill moves. ``bps`` pins the cost for
+    this fill — the Playbook v6 crypto tiers pass theirs — and the
+    default None reads :func:`slippage_bps`, the equity cost (the
+    ``TRADER_SLIPPAGE_BPS`` override governs equities only, never the
+    crypto tiers).
     """
-    cost = slippage_bps() / 10_000.0
+    cost = (slippage_bps() if bps is None else bps) / 10_000.0
     if cost == 0.0:
         return quote
     return quote * (1.0 + cost) if action == "buy" else quote * (1.0 - cost)
@@ -174,11 +198,18 @@ class PaperAccount:
         """One Playbook v4 challenger book (``lab_<name>``) in the same file."""
         return PaperAccount(self.path, section=variant_section(name))
 
+    def crypto_book(self) -> PaperAccount:
+        """The Playbook v6 crypto challenger book (``lab_crypto``)."""
+        return PaperAccount(self.path, section=CRYPTO_SECTION)
+
     def lab_books(self) -> list[tuple[str, PaperAccount]]:
         """Every book in the file after the real one: shadow, then challengers.
 
         The loop's guardian and flatten iterate this so a new book joins
         the shared machinery by existing, not by being named in the loop.
+        The Playbook v6 crypto book is deliberately *not* here: it never
+        flattens at 15:55 and its exits are its own, so the loop drives
+        it separately (see :mod:`trader.session`).
         """
         books: list[tuple[str, PaperAccount]] = [("champion", self.shadow())]
         books += [(name, self.variant_book(name)) for name in CHALLENGERS]
@@ -581,6 +612,27 @@ class PaperAccount:
             self._save(state)
             return True
 
+    def update_peak(self, ticker: str, peak_price: float) -> bool:
+        """Record a position's highest price since entry; never lower it.
+
+        The crypto altcoins' trailing slide stop (Playbook v6) judges a
+        position against the best price it has seen, so every exit
+        evaluation persists that peak here — the same raise-only rule
+        as :meth:`update_stop`. Returns True when the peak moved.
+        """
+        ticker = ticker.strip().upper()
+        with self._locked():
+            state = self._load()
+            pos = state["positions"].get(ticker)
+            if pos is None:
+                return False
+            current = pos.get("peak_price")
+            if current is not None and peak_price <= float(current):
+                return False
+            pos["peak_price"] = round(float(peak_price), 4)
+            self._save(state)
+            return True
+
     def positions_detail(self) -> dict[str, dict[str, Any]]:
         """The raw positions, entry metadata and all, as stored."""
         return {t: dict(p) for t, p in self.state()["positions"].items()}
@@ -660,6 +712,37 @@ class PaperAccount:
                 self._save(state)
             return seeded
 
+    def ensure_crypto(self, now: datetime) -> bool:
+        """Seed the Playbook v6 crypto challenger book, once, at $75.
+
+        Unlike the v4 challengers — seeded at the real account's value —
+        the crypto book's stake is fixed by Jon's split-the-pot order:
+        :data:`CRYPTO_SEED` in virtual cash, half of the $150 the lab
+        started with, with the same amount recorded as its return base
+        and a half mirror fraction for later deposits (see
+        :meth:`mirror_deposit`). A no-op before the race starts and
+        after the book exists. Returns True when it seeded.
+        """
+        with self._locked():
+            state = self._load()
+            race = state.get("race")
+            if not isinstance(race, dict) or not race.get("start_date"):
+                return False
+            variants = race.setdefault("variants", {})
+            if CRYPTO_NAME in variants:
+                return False
+            book = _seed()
+            book["cash"] = CRYPTO_SEED
+            book["deposits_total"] = CRYPTO_SEED
+            state[CRYPTO_SECTION] = book
+            variants[CRYPTO_NAME] = {
+                "started_date": now.astimezone(ET).date().isoformat(),
+                "base": CRYPTO_SEED,
+                "mirror_fraction": CRYPTO_MIRROR_FRACTION,
+            }
+            self._save(state)
+            return True
+
     def mirror_deposit(self, amount: float, spy_price: float | None) -> None:
         """Mirror a real deposit into the shadow book and the SPY line.
 
@@ -668,7 +751,11 @@ class PaperAccount:
         starts (that deposit is inside the race's starting value). Every
         started Playbook v4 challenger book is mirrored too, and its
         return base grows by the same amount, so no line is diluted or
-        flattered by money arriving mid-race.
+        flattered by money arriving mid-race. The Playbook v6 crypto
+        book is the one exception: its race entry carries a
+        ``mirror_fraction`` (a half), and it receives — and its base
+        grows by — only that fraction of each deposit, per Jon's
+        split-the-pot order.
         """
         with self._locked():
             state = self._load()
@@ -685,9 +772,10 @@ class PaperAccount:
                 book = state.get(variant_section(name))
                 if not isinstance(book, dict) or "cash" not in book:
                     continue
-                book["cash"] = round(float(book["cash"]) + amount, 2)
-                book["deposits_total"] = round(float(book["deposits_total"]) + amount, 2)
-                info["base"] = round(float(info.get("base") or 0.0) + amount, 2)
+                fraction = float(info.get("mirror_fraction") or 1.0)
+                book["cash"] = round(float(book["cash"]) + amount * fraction, 2)
+                book["deposits_total"] = round(float(book["deposits_total"]) + amount * fraction, 2)
+                info["base"] = round(float(info.get("base") or 0.0) + amount * fraction, 2)
             race["deposits"] = round(float(race.get("deposits") or 0.0) + amount, 2)
             if spy_price is not None and math.isfinite(spy_price) and spy_price > 0:
                 race["spy_shares"] = round(
@@ -769,6 +857,10 @@ class PaperAccount:
         :data:`PROMOTION_MIN_DAYS` trading days old *and* it is beating
         the champion shadow *and* its drawdown is no worse — and even
         then nothing promotes it but Jon.
+
+        Playbook v6 appends the crypto book as one more variant, judged
+        by the same eligibility rule against its own base — its $75
+        seed plus the halved deposits mirrored in since.
         """
         race = self.race_state()
         if race is None:
@@ -825,6 +917,25 @@ class PaperAccount:
                 and float(entry["max_drawdown_pct"]) <= float(champion["max_drawdown_pct"])
             )
             variants.append(entry)
+
+        crypto_info = (race.get("variants") or {}).get(CRYPTO_NAME)
+        if isinstance(crypto_info, dict):
+            crypto_base = float(crypto_info.get("base") or 0.0)
+            crypto = self._variant_line(
+                CRYPTO_NAME,
+                self.crypto_book(),
+                quotes,
+                crypto_base,
+                started_date=crypto_info.get("started_date"),
+                eligible=False,
+            )
+            crypto["eligible"] = bool(
+                trading_days >= PROMOTION_MIN_DAYS
+                and crypto_base > 0
+                and float(crypto["return_pct"]) > float(champion["return_pct"])
+                and float(crypto["max_drawdown_pct"]) <= float(champion["max_drawdown_pct"])
+            )
+            variants.append(crypto)
 
         return {
             "race_start_date": race["start_date"],

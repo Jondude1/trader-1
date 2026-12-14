@@ -368,5 +368,6 @@ def test_api_scorecard_carries_the_variants(tmp_path) -> None:
         "loose",
         "runner",
         "fast",
+        "crypto",  # Playbook v6: the scorecard endpoint seeds the crypto book
     ]
     assert card["real"] == {"value": 100.0, "return_pct": 0.0}  # v3 shape intact

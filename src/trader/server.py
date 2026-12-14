@@ -13,7 +13,7 @@ Endpoints (all JSON):
   :class:`trader.service.RunRequest` for the fields)
 * ``GET  /api/v1/paper``       the paper account Hermes manages, at live prices
 * ``GET  /api/v1/paper/trades``  the paper account's trade log, newest first
-* ``GET  /api/v1/paper/scorecard``  the race: real vs shadow vs SPY, plus the v4 lab
+* ``GET  /api/v1/paper/scorecard``  the race: real vs shadow vs SPY, plus the lab and crypto book
 * ``GET  /api/v1/paper/context``  the pre-decision context for the v5 panel, read-only
 * ``POST /api/v1/paper/deposit`` add fake money ($50 or $100) to the paper account
 * ``POST /api/v1/paper/act``   run one Hermes decision session right now
@@ -247,11 +247,13 @@ class TraderAPI:
             for t in book.held_tickers()
             if t not in quotes
         ]
+        extra += [t for t in self.paper.crypto_book().held_tickers() if t not in quotes]
         if extra:
             quotes.update(prices_from_details(self.quote_details(extra)))
         before = self.paper.snapshot(quotes)
         self.paper.ensure_race(float(before["total_value"]), quotes.get("SPY"), self.now_fn())
         self.paper.ensure_variants(float(before["total_value"]), self.now_fn())
+        self.paper.ensure_crypto(self.now_fn())
         return self.paper.scorecard(quotes)
 
     def paper_act(self) -> dict[str, Any]:

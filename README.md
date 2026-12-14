@@ -339,6 +339,76 @@ copy in `android/fixtures/` the same shape; `python -m tests.test_app_contract` 
 The paper account below is the practice account the app's `PracticeAccount` interface in
 `android/core` was drawn for.
 
+### Playbook v6: the crypto challenger
+
+One more book joins the lab — a crypto book, trading a market that
+never closes, under Jon's two orders: *split the pot*, and *with
+altcoins, sell the moment they start sliding*.
+
+**The universe.** BTC-USD and ETH-USD (the majors) plus six altcoins —
+SOL, XRP, DOGE, ADA, AVAX, LINK (all `-USD` pairs via yfinance, 30-minute
+bars throughout; every ticker was verified returning bars before it was
+admitted). The "day" is the Eastern calendar day: the day open is its
+first 30-minute bar, VWAP runs over the day's bars, the noise band is
+per 30-minute slot over the full 24 hours, and RVOL divides the volume
+so far today by the average cumulative volume at the same slot over
+prior days. Relative strength is measured against **BTC** the way the
+equity books measure it against SPY: an altcoin must be *beating
+Bitcoin* (rs > 0), not merely rising, and BTC qualifies on its own
+gates. The entry gates are otherwise the champion's — above the band
+and above VWAP, top-3 by relative strength, RVOL ≥ 1.0 — with no entry
+window and no earnings veto: the market never closes and coins don't
+report earnings.
+
+**The split stake.** The crypto book is seeded once at **$75** — half
+of the $150 the lab started with — and receives **half of each future
+deposit** (a per-book mirror fraction of 0.5 in the race bookkeeping).
+The equity books keep their established bases and full mirroring,
+untouched. On the scorecard it stands as one more variant, judged
+against its own base ($75 plus the halved deposits) under the same
+20-trading-day eligibility rule as the other challengers.
+
+**Per-tier costs.** Crypto fills pay what crypto actually costs, not
+the equity 5bp: **50bp a side on the majors, 150bp a side on the
+altcoins**. (The `TRADER_SLIPPAGE_BPS` override governs equities only.)
+
+**The tight altcoin exits.** Majors run the champion exits unchanged
+(entry-VWAP stop, VWAP loss, +2R target, 90-minute time stop). The
+altcoins run Jon's tight rules, in this order:
+
+- **Hard stop** — price at or below entry × 0.94: out, whatever the
+  path was. (Buys are also *sized* against this stop, not the VWAP.)
+- **Trailing slide stop** — price at or below 96% of the position's
+  peak price since entry (−4% from the top): out. The peak is
+  persisted in the position at every evaluation, so the ratchet
+  survives restarts.
+- **VWAP loss**, as the champion's.
+- **+2R profit target**, as the champion's.
+- **60-minute time stop** for a trade that hasn't reached +1R.
+
+The logic is asymmetry: an altcoin that moons keeps riding until it
+gives back 4% from its peak, while a loser is capped near −6% plus
+costs. The system does not predict moonshots; it reacts to confirmed
+momentum and refuses to ride a slide down.
+
+**Schedule and breakers.** A mechanical crypto session runs every 30
+minutes **around the clock**, and the guardian sweeps the crypto book
+every five minutes whenever it holds a position — so the loop now
+wakes at least every five minutes at 3 AM too, if a coin is open. The
+book's breakers mirror the equity set on its own numbers (−2% Eastern
+day blocks new buys, −3% flattens the book, −20% peak drawdown halts,
+a stopped-out coin is banned for the day; max 2 positions, max 3 buys
+per day, 1% risk sizing with the same 25%/50% caps). There is **no
+15:55 flatten** — the equity books still flatten on schedule; the
+crypto book holds through it, because its market has no close.
+
+**The honest note.** These are paper fills. In a real altcoin slide,
+liquidity vanishes and spreads blow out exactly when the trailing stop
+fires — a live fill would likely be worse than even the 150bp modeled
+here, sometimes much worse. The crypto book measures whether the
+*momentum-plus-tight-exits* shape has anything to it; it does not
+prove what live trading would have kept.
+
 ## Data
 
 Free sources only, no accounts or keys:
