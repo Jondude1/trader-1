@@ -159,7 +159,7 @@ class ScreensTest {
             )
         }
         compose.onNodeWithText("Install v1.0.42 (9.0 MB)").assertExists()
-        compose.onNodeWithText("Connected to trader 0.1.0, prices from yahoo.").assertExists()
+        compose.onNodeWithText("Connected to trader 0.1.0, prices from Yahoo.").assertExists()
         compose.onRoot().captureRoboImage("screenshots/08-settings.png")
     }
 }

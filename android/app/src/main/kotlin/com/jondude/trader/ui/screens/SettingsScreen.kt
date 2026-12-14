@@ -102,7 +102,7 @@ fun SettingsContent(
                 Dot(Palette.Sage)
                 Spacer(Modifier.width(10.dp))
                 Muted(
-                    "Connected to trader ${connection.health.version}, prices from ${connection.health.source}.",
+                    "Connected to trader ${connection.health.version}, prices from ${connection.health.source.replaceFirstChar { it.uppercase() }}.",
                     color = Palette.Sage,
                 )
             }
