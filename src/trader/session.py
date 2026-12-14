@@ -39,6 +39,16 @@ signals-only twin account in the same state file that buys the top
 qualified candidate under identical gates, sizing and exits, so Hermes's
 judgment can be scored against the system alone (and both against SPY
 buy-and-hold) over the 60-trading-day race in the paper scorecard.
+
+Playbook v4 turns the shadow idea into an experiment lab. The trading
+parameters now live in :mod:`trader.profiles`: the champion profile is
+exactly the v2/v3 numbers and still drives the real account and the
+shadow; four challenger profiles (``tight``, ``loose``, ``runner``,
+``fast``) each run their own mechanical session in their own book after
+every real session, sharing the session's one signal computation, and
+the guardian and the flatten cover every book. Challengers never call
+Hermes and never touch the real account — they exist so a better rule
+set can prove itself over at least 20 race days before Jon promotes it.
 """
 
 from __future__ import annotations
@@ -58,6 +68,7 @@ from trader.paper import (
     now_et,
     prices_from_details,
 )
+from trader.profiles import CHALLENGERS, CHAMPION, Profile
 from trader.service import RequestError
 from trader.signals import build_signals, qualified_candidates, vetoed_candidates
 
@@ -81,11 +92,11 @@ SESSION_TIMES = _session_times()
 MAX_SESSION_TRADES = 5
 
 # -- the Playbook v2 risk numbers (research notes, section 5) ----------------
+# The per-profile numbers (risk budget, profit target, time stop, entry
+# gates) live in trader.profiles since Playbook v4; what remains here is
+# shared by every profile: the breakers and the position caps.
 
-#: Risk budget per trade, as a fraction of total account value...
-BASE_RISK = 0.01
-#: ...halved once the drawdown from the peak reaches this.
-HALVED_RISK = 0.005
+#: The drawdown from the peak at which the risk budget halves.
 HALVE_DRAWDOWN = 0.10
 #: Drawdown from the all-time peak that halts trading until a deposit.
 HALT_DRAWDOWN = 0.20
@@ -99,10 +110,6 @@ MAX_BUYS_PER_DAY = 3
 #: The day's P/L lines: -2% blocks new buys, -3% flattens everything.
 DAY_BLOCK_BUYS_PNL = -0.02
 DAY_FLATTEN_PNL = -0.03
-#: The profit target, in multiples of the per-share risk (R).
-TARGET_R = 2.0
-#: A trade that has not reached +1R within this many minutes is closed.
-TIME_STOP_MINUTES = 90
 #: Everything is sold at this time, every day — no overnight holds.
 FLATTEN_TIME = time(15, 55)
 
@@ -337,15 +344,23 @@ def _code_exits(
     signals: Mapping[str, Mapping[str, Any]],
     quotes: Mapping[str, float],
     now: datetime,
+    profile: Profile = CHAMPION,
 ) -> list[dict[str, Any]]:
     """The mechanical exits, evaluated for every position before Hermes.
 
     In order: the hard stop, the VWAP loss (entered above VWAP, now below
-    it), the +2R profit target, and the 90-minute time stop for a trade
-    that has not reached +1R. A stop-loss exit also bans the ticker for
-    the rest of the day. This one implementation is shared by full
-    sessions and by the guardian's five-minute sweeps (Playbook v3);
-    exits are judged against the quote and filled at the slipped price.
+    it), the profit target (+2R for the champion), and the time stop for
+    a trade that has not reached +1R within the profile's minutes. A
+    stop-loss exit also bans the ticker for the rest of the day. This
+    one implementation is shared by full sessions and by the guardian's
+    five-minute sweeps (Playbook v3); exits are judged against the quote
+    and filled at the slipped price.
+
+    A trailing profile (Playbook v4's ``runner``) has no fixed target:
+    before the checks, its stop ratchets up — to breakeven once price
+    reaches entry + 1R, to entry + 1R once price reaches entry + 2R —
+    and the ratchet is written back to the book, so it never moves down
+    and every later sweep judges against the trailed stop.
     """
     exits: list[dict[str, Any]] = []
     for ticker, pos in sorted(account.positions_detail().items()):
@@ -354,6 +369,14 @@ def _code_exits(
         if entry is None or stop is None or rps is None or price is None:
             continue
         entry, stop, rps = float(entry), float(stop), float(rps)
+        if profile.trailing:
+            trailed = stop
+            if price >= entry + 2 * rps:
+                trailed = max(trailed, entry + rps)
+            elif price >= entry + rps:
+                trailed = max(trailed, entry)
+            if trailed > stop and account.update_stop(ticker, trailed):
+                stop = trailed
         rule: str | None = None
         reason: str | None = None
         if price <= stop:
@@ -368,10 +391,11 @@ def _code_exits(
                 and price < float(vwap_now)
             ):
                 rule, reason = "vwap", VWAP_REASON
-            elif price >= entry + TARGET_R * rps:
+            elif not profile.trailing and price >= entry + profile.target_r * rps:
                 rule, reason = "target", TARGET_REASON
-            elif _held_minutes(pos, now) >= TIME_STOP_MINUTES and price - entry < rps:
-                rule, reason = "time", TIME_REASON
+            elif _held_minutes(pos, now) >= profile.time_stop_min and price - entry < rps:
+                rule = "time"
+                reason = f"Sold by the system's {profile.time_stop_min}-minute time stop"
         if rule is None or reason is None:
             continue
         try:
@@ -403,6 +427,8 @@ def _run_real_session(
     risk = _risk_view(account.state(), float(snapshot["total_value"]))
     # The first v3 run starts the three-way race from this valuation.
     account.ensure_race(float(snapshot["total_value"]), quotes.get("SPY"), now)
+    # The first v4 run seeds the challenger books from the same line.
+    account.ensure_variants(float(snapshot["total_value"]), now)
 
     notes: list[str] = []
     backfilled = account.backfill_metadata(now)
@@ -541,7 +567,104 @@ def run_session(
     now = now or now_et()
     result = _run_real_session(account, hermes, quotes_fn=quotes_fn, signals_fn=signals_fn, now=now)
     run_shadow_session(account, quotes_fn=quotes_fn, signals_fn=signals_fn, now=now)
+    run_variant_sessions(account, quotes_fn=quotes_fn, signals_fn=signals_fn, now=now)
     return result
+
+
+def _run_mechanical_session(
+    book: PaperAccount,
+    profile: Profile,
+    *,
+    label: str,
+    quotes_fn: Callable[[list[str]], dict[str, dict[str, float | None]]] = get_quote_details,
+    signals_fn: SignalsFn | None = None,
+    signals: Mapping[str, Mapping[str, Any]] | None = None,
+    now: datetime,
+) -> dict[str, Any]:
+    """One mechanical session on one book under one profile.
+
+    Same valuation, same breakers, same code exits, same gates and sizing
+    as the real session — but the only "decision" is mechanical: buy the
+    top-ranked candidate that qualifies under *this profile's* gates.
+    Hermes is never consulted. ``signals`` may carry a computation the
+    caller already made (the challengers share one per session round);
+    without it the signals are built here, as the shadow has always done.
+    """
+    state = book.state()
+    tickers = list(dict.fromkeys([*WATCHLIST, *sorted(state["positions"])]))
+    details = quotes_fn(tickers)
+    quotes = prices_from_details(details)
+    snapshot = book.snapshot(quotes)
+    risk = _risk_view(book.state(), float(snapshot["total_value"]))
+
+    def done(
+        note: str, trades: list[dict[str, Any]], exits: list[dict[str, Any]]
+    ) -> dict[str, Any]:
+        book.record_session(
+            note,
+            len(trades),
+            qualified=[c["ticker"] for c in qualified_candidates(signals_map, now, profile)],
+            vetoed=[c["ticker"] for c in vetoed_candidates(signals_map, now, profile)],
+            code_exits=_exit_records(exits),
+        )
+        return {"trades": trades}
+
+    if risk["halted"] or risk["drawdown_pct"] >= HALT_DRAWDOWN:
+        if not risk["halted"]:
+            book.set_halted()
+        return {"trades": []}
+    if now.weekday() < 5 and now.astimezone(ET).time() >= FLATTEN_TIME:
+        exits = flatten_positions(book, quotes, mark_day_done=True)
+        return {"trades": [e["trade"] for e in exits]}
+    if snapshot["cash"] <= 0 and not snapshot["positions"]:
+        return {"trades": []}
+
+    signals_map: Mapping[str, Mapping[str, Any]] = (
+        signals
+        if signals is not None
+        else (signals_fn(tickers, now) if signals_fn is not None else build_signals(tickers, now))
+    )
+
+    if risk["day_pnl_pct"] <= DAY_FLATTEN_PNL:
+        exits = flatten_positions(
+            book, quotes, reason=DAILY_LOSS_REASON, rule="daily_loss", stop_out=True
+        )
+        book.block_buys_today()
+        return done(DAILY_LOSS_NOTE, [e["trade"] for e in exits], exits)
+
+    exits = _code_exits(book, signals_map, quotes, now, profile)
+    if exits:
+        snapshot = book.snapshot(quotes)
+        risk = _risk_view(book.state(), float(snapshot["total_value"]))
+        if risk["day_pnl_pct"] <= DAY_FLATTEN_PNL and snapshot["positions"]:
+            more = flatten_positions(
+                book, quotes, reason=DAILY_LOSS_REASON, rule="daily_loss", stop_out=True
+            )
+            exits += more
+            book.block_buys_today()
+            return done(DAILY_LOSS_NOTE, [e["trade"] for e in exits], exits)
+    if risk["day_pnl_pct"] <= DAY_BLOCK_BUYS_PNL and not risk["buys_blocked"]:
+        book.block_buys_today()
+        risk = {**risk, "buys_blocked": True}
+
+    candidates = qualified_candidates(signals_map, now, profile)
+    trades = [e["trade"] for e in exits]
+    note = f"{label}: no qualified candidate to buy."
+    if candidates:
+        top = candidates[0]
+        decision = {
+            "action": "buy",
+            "ticker": top["ticker"],
+            "amount_usd": None,
+            "reason": f"{label}: the top qualified candidate, taken without Hermes.",
+        }
+        executed, _skipped = _execute(
+            book, [decision], quotes, snapshot, {top["ticker"]: top}, risk, now, profile=profile
+        )
+        trades += executed
+        if executed:
+            note = f"{label}: bought {top['ticker']}, the top qualified candidate."
+    return done(note, trades, exits)
 
 
 def run_shadow_session(
@@ -553,91 +676,63 @@ def run_shadow_session(
 ) -> dict[str, Any]:
     """One signals-only session on the shadow book: the race's control group.
 
-    Same valuation, same breakers, same code exits, same gates and sizing
-    as the real session — but the only "decision" is mechanical: buy the
-    top-ranked qualified candidate (subject to every gate in
-    :func:`_execute`). Hermes is never consulted. Runs only once the race
-    has started; returns ``{"trades": [...]}`` for the shadow book.
+    The champion profile's mechanical session (see
+    :func:`_run_mechanical_session`) on the ``shadow`` book. Runs only
+    once the race has started; returns ``{"trades": [...]}``.
     """
     now = now or now_et()
     if account.race_state() is None:
         return {"trades": []}
-    shadow = account.shadow()
-    state = shadow.state()
-    tickers = list(dict.fromkeys([*WATCHLIST, *sorted(state["positions"])]))
-    details = quotes_fn(tickers)
-    quotes = prices_from_details(details)
-    snapshot = shadow.snapshot(quotes)
-    risk = _risk_view(shadow.state(), float(snapshot["total_value"]))
+    return _run_mechanical_session(
+        account.shadow(),
+        CHAMPION,
+        label="Shadow",
+        quotes_fn=quotes_fn,
+        signals_fn=signals_fn,
+        now=now,
+    )
 
-    def done(
-        note: str, trades: list[dict[str, Any]], exits: list[dict[str, Any]]
-    ) -> dict[str, Any]:
-        shadow.record_session(
-            note,
-            len(trades),
-            qualified=[c["ticker"] for c in qualified_candidates(signals, now)]
-            if signals is not None
-            else [],
-            vetoed=[c["ticker"] for c in vetoed_candidates(signals, now)]
-            if signals is not None
-            else [],
-            code_exits=_exit_records(exits),
-        )
-        return {"trades": trades}
 
-    if risk["halted"] or risk["drawdown_pct"] >= HALT_DRAWDOWN:
-        if not risk["halted"]:
-            shadow.set_halted()
-        return {"trades": []}
-    if now.weekday() < 5 and now.astimezone(ET).time() >= FLATTEN_TIME:
-        exits = flatten_positions(shadow, quotes, mark_day_done=True)
-        return {"trades": [e["trade"] for e in exits]}
-    if snapshot["cash"] <= 0 and not snapshot["positions"]:
-        return {"trades": []}
+def run_variant_sessions(
+    account: PaperAccount,
+    *,
+    quotes_fn: Callable[[list[str]], dict[str, dict[str, float | None]]] = get_quote_details,
+    signals_fn: SignalsFn | None = None,
+    now: datetime | None = None,
+) -> dict[str, list[dict[str, Any]]]:
+    """One mechanical session per started challenger book (Playbook v4).
 
+    All challengers judge the same market, so the signals are computed
+    once here and shared — each book then applies its own profile's
+    gates to them. A challenger that has not been seeded yet (its name
+    is missing from the race bookkeeping) sits the round out. Returns
+    ``{name: trades}`` for the challengers that ran.
+    """
+    now = now or now_et()
+    race = account.race_state()
+    if race is None:
+        return {}
+    started = race.get("variants") or {}
+    names = [name for name in CHALLENGERS if name in started]
+    if not names:
+        return {}
+    tickers = list(WATCHLIST)
+    for name in names:
+        tickers += account.variant_book(name).held_tickers()
+    tickers = list(dict.fromkeys(tickers))
     signals = signals_fn(tickers, now) if signals_fn is not None else build_signals(tickers, now)
-
-    if risk["day_pnl_pct"] <= DAY_FLATTEN_PNL:
-        exits = flatten_positions(
-            shadow, quotes, reason=DAILY_LOSS_REASON, rule="daily_loss", stop_out=True
+    out: dict[str, list[dict[str, Any]]] = {}
+    for name in names:
+        result = _run_mechanical_session(
+            account.variant_book(name),
+            CHALLENGERS[name],
+            label=f"Variant {name}",
+            quotes_fn=quotes_fn,
+            signals=signals,
+            now=now,
         )
-        shadow.block_buys_today()
-        return done(DAILY_LOSS_NOTE, [e["trade"] for e in exits], exits)
-
-    exits = _code_exits(shadow, signals, quotes, now)
-    if exits:
-        snapshot = shadow.snapshot(quotes)
-        risk = _risk_view(shadow.state(), float(snapshot["total_value"]))
-        if risk["day_pnl_pct"] <= DAY_FLATTEN_PNL and snapshot["positions"]:
-            more = flatten_positions(
-                shadow, quotes, reason=DAILY_LOSS_REASON, rule="daily_loss", stop_out=True
-            )
-            exits += more
-            shadow.block_buys_today()
-            return done(DAILY_LOSS_NOTE, [e["trade"] for e in exits], exits)
-    if risk["day_pnl_pct"] <= DAY_BLOCK_BUYS_PNL and not risk["buys_blocked"]:
-        shadow.block_buys_today()
-        risk = {**risk, "buys_blocked": True}
-
-    candidates = qualified_candidates(signals, now)
-    trades = [e["trade"] for e in exits]
-    note = "Shadow: no qualified candidate to buy."
-    if candidates:
-        top = candidates[0]
-        decision = {
-            "action": "buy",
-            "ticker": top["ticker"],
-            "amount_usd": None,
-            "reason": "Shadow: the top qualified candidate, taken without Hermes.",
-        }
-        executed, _skipped = _execute(
-            shadow, [decision], quotes, snapshot, {top["ticker"]: top}, risk, now
-        )
-        trades += executed
-        if executed:
-            note = f"Shadow: bought {top['ticker']}, the top qualified candidate."
-    return done(note, trades, exits)
+        out[name] = result["trades"]
+    return out
 
 
 def guardian_check(
@@ -646,14 +741,16 @@ def guardian_check(
     quotes_fn: Callable[[list[str]], dict[str, dict[str, float | None]]] = get_quote_details,
     signals_fn: SignalsFn | None = None,
     now: datetime | None = None,
+    profile: Profile = CHAMPION,
 ) -> list[dict[str, Any]]:
-    """One code-only exit sweep over a single book (real or shadow).
+    """One code-only exit sweep over a single book (real, shadow, or lab).
 
     The guardian runs the same evaluation a full session runs — the -3%
-    daily-loss flatten first, then the shared code exits — but it never
-    asks Hermes, never buys, and never writes a session record: its exits
-    show up in the book's trade log with their mechanical reasons, and
-    nowhere else. Returns the trades that filled.
+    daily-loss flatten first, then the shared code exits under the
+    book's profile — but it never asks Hermes, never buys, and never
+    writes a session record: its exits show up in the book's trade log
+    with their mechanical reasons, and nowhere else. Returns the trades
+    that filled.
     """
     now = now or now_et()
     if not account.state()["positions"]:
@@ -672,7 +769,7 @@ def guardian_check(
         account.block_buys_today()
         return [e["trade"] for e in exits]
     signals = signals_fn(tickers, now) if signals_fn is not None else build_signals(tickers, now)
-    exits = _code_exits(account, signals, quotes, now)
+    exits = _code_exits(account, signals, quotes, now, profile)
     return [e["trade"] for e in exits]
 
 
@@ -684,20 +781,24 @@ def _execute(
     candidates: Mapping[str, Mapping[str, Any]],
     risk: Mapping[str, Any],
     now: datetime,
+    *,
+    profile: Profile = CHAMPION,
 ) -> tuple[list[dict[str, Any]], list[str]]:
-    """Fill Hermes's decisions under the Playbook v2 gates, in order.
+    """Fill decisions under the Playbook v2 gates, in order.
 
     Sells of held positions are free. A buy must name a qualified
     candidate, fit the position and daily-buy limits, not be stopped out
     or blocked by the daily loss breaker — and is sized by code from the
-    risk budget, with Hermes's amount acting only as a cap.
+    profile's risk budget, with any suggested amount acting only as a cap.
     """
     total = float(snapshot["total_value"])
     cash = float(snapshot["cash"])
     invested = float(snapshot["positions_value"])
     held = {p["ticker"]: float(p["shares"]) for p in snapshot["positions"]}
     values = {p["ticker"]: float(p["value"]) for p in snapshot["positions"]}
-    risk_pct = HALVED_RISK if float(risk["drawdown_pct"]) >= HALVE_DRAWDOWN else BASE_RISK
+    risk_pct = (
+        profile.risk_pct / 2 if float(risk["drawdown_pct"]) >= HALVE_DRAWDOWN else profile.risk_pct
+    )
     buys_left = max(0, MAX_BUYS_PER_DAY - int(risk["buys_today"]))
     stopped = set(risk["stopped_out"])
     entry_at = now.astimezone(ET).isoformat(timespec="seconds")
@@ -819,12 +920,12 @@ def _flatten_due(account: PaperAccount, now: datetime) -> bool:
 
 
 def _positions_open(account: PaperAccount) -> bool:
-    """True when either book holds a position the guardian should watch."""
+    """True when any book holds a position the guardian should watch."""
     if account.held_tickers():
         return True
     if account.race_state() is None:
         return False
-    return bool(account.shadow().held_tickers())
+    return any(book.held_tickers() for _name, book in account.lab_books())
 
 
 def next_wake(account: PaperAccount, now: datetime) -> datetime:
@@ -862,8 +963,9 @@ def run_loop(  # pragma: no cover - blocks forever, like serve
     A slot is skipped when a session already ran within the last 10 minutes
     (say the loop restarted, or Jon tapped "act now" just before the slot).
     The 15:55 end-of-day flatten is code-only and runs once, on time,
-    whether or not a session is due. Between sessions, while any position
-    is open in either book, the guardian re-checks the code exits every
+    whether or not a session is due, and it flattens every book — real,
+    shadow, and the Playbook v4 lab. Between sessions, while any position
+    is open in any book, the guardian re-checks the code exits every
     five minutes (Playbook v3) — it never asks Hermes and never writes a
     session record.
     """
@@ -877,15 +979,15 @@ def run_loop(  # pragma: no cover - blocks forever, like serve
     while True:
         now = now_et()
         if _flatten_due(account, now):
+            books = [account, *(book for _name, book in account.lab_books())]
             tickers = list(
-                dict.fromkeys(
-                    [*WATCHLIST, *account.held_tickers(), *account.shadow().held_tickers()]
-                )
+                dict.fromkeys([*WATCHLIST, *(t for book in books for t in book.held_tickers())])
             )
             details = quotes_fn(tickers)
             quotes = prices_from_details(details)
-            exits = flatten_positions(account, quotes, mark_day_done=True)
-            exits += flatten_positions(account.shadow(), quotes, mark_day_done=True)
+            exits: list[dict[str, Any]] = []
+            for book in books:
+                exits += flatten_positions(book, quotes, mark_day_done=True)
             print(
                 f"[{now.isoformat(timespec='seconds')}] end-of-day flatten: "
                 f"{len(exits)} position(s) sold",
@@ -917,9 +1019,11 @@ def run_loop(  # pragma: no cover - blocks forever, like serve
             and (last_guardian is None or now - last_guardian >= timedelta(minutes=4))
         ):
             trades = guardian_check(account, quotes_fn=quotes_fn, signals_fn=signals_fn, now=now)
-            trades += guardian_check(
-                account.shadow(), quotes_fn=quotes_fn, signals_fn=signals_fn, now=now
-            )
+            for name, book in account.lab_books():
+                profile = CHAMPION if name == "champion" else CHALLENGERS[name]
+                trades += guardian_check(
+                    book, quotes_fn=quotes_fn, signals_fn=signals_fn, now=now, profile=profile
+                )
             last_guardian = now
             if trades:
                 print(

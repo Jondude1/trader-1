@@ -71,7 +71,7 @@ example of the output, not evidence of an edge.
 | `trader export --out results/latest.json` | Run the published examples in `research/dashboard.json` and write the results file the phone app reads. Not logged. |
 | `trader serve [--host 127.0.0.1] [--port 8770]` | Serve backtests to the phone app (JSON API). App runs are logged like any other. |
 | `trader paper status` | Print the paper account (fake money, Playbook v2 trading) at live prices. |
-| `trader paper scorecard` | Print the Playbook v3 race: Hermes vs the signals-only shadow vs SPY buy-and-hold. |
+| `trader paper scorecard` | Print the race: Hermes vs the signals-only shadow vs SPY buy-and-hold, plus the v4 lab's per-variant report cards. |
 | `trader paper session` | Run one Playbook v2 session on the paper account now. |
 | `trader paper flatten` | Sell every paper position now — the 15:55 close-out, run by hand. |
 | `trader paper loop` | Run paper sessions every 30 minutes while the market is open (9:30–16:00 ET), Mon–Fri, forever; flattens at 15:55. |
@@ -231,6 +231,44 @@ v3 keeps the v2 playbook and fixes its four known gaps:
 - Hermes's address, model and key are read at call time from
   `~/Projects/Anzu-1/obelisk/hermes_config.json` on Nexus (override the path with
   `TRADER_HERMES_CONFIG`); the key never enters this repo.
+
+### Playbook v4: the experiment lab
+
+v4 asks the obvious next question — are the champion's numbers the right
+numbers? — and answers it the same way v3 answered the Hermes question:
+with parallel books and a fair race, not with opinions. The trading
+parameters now live in one place (`trader/profiles.py`); the **champion**
+profile is exactly the v2/v3 set (14-day band, RVOL ≥ 1, top-3 RS, 1%
+risk, +2R target, 90-minute time stop, 10:00 entries) and still drives
+the real account and the signals-only shadow. Four **challenger** books
+run alongside it in the same state file, seeded flat from the real
+account's value at the first v4 touch and deposit-mirrored like the
+shadow, each changing exactly one idea:
+
+- **`tight`** — RVOL ≥ 1.5 and only the top-1 RS name. *Fewer, better entries.*
+- **`loose`** — a 7-day noise band, RVOL ≥ 0.8, top-5 RS. *The champion's
+  gates are too strict and miss good moves.*
+- **`runner`** — no fixed profit target; the stop trails instead
+  (breakeven at +1R, +1R at +2R, never down). *The +2R cap cuts the best
+  trades short.*
+- **`fast`** — entries from 09:45 and a 60-minute time stop. *The early
+  tape and quicker verdicts are where the money is.*
+
+Every challenger runs a mechanical session after each real session —
+signals computed once, gates applied per profile — and obeys the same
+sizing caps, breakers, code exits, 5-minute guardian and 15:55 flatten
+as the champion, with its own parameters where they differ. None of them
+calls Hermes, and none can touch the real book. The scorecard gains a
+`variants` array (the v3 lines are unchanged): per book, value and
+return against its own base, trade count, win rate over closed trades,
+and max drawdown from its sampled value history.
+
+**Promotion discipline.** A challenger shows as `eligible` only when the
+race is at least **20 trading days** old *and* it is beating the champion
+shadow *and* its max drawdown is no worse. Eligibility changes nothing
+by itself — promotion is Jon's call, made from the nightly reports, and
+applied by hand. Until the window matures, treat the daily standings as
+what they mostly are on a ~$100 book: noise with a storyline.
 
 The loop is its own systemd user service on Nexus, next to `trader.service`:
 

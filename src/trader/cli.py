@@ -487,10 +487,16 @@ def cmd_paper(args: argparse.Namespace) -> int:
         print(json.dumps(snapshot, indent=2))
         return 0
     if args.paper_command == "scorecard":
-        tickers = list(dict.fromkeys([*_paper_tickers(account), *account.shadow().held_tickers()]))
+        books = [account, *(book for _name, book in account.lab_books())]
+        tickers = list(
+            dict.fromkeys(
+                [*_paper_tickers(account), *(t for book in books for t in book.held_tickers())]
+            )
+        )
         quotes = get_quotes(tickers)
         before = account.snapshot(quotes)
         account.ensure_race(float(before["total_value"]), quotes.get("SPY"), now_et())
+        account.ensure_variants(float(before["total_value"]), now_et())
         print(json.dumps(account.scorecard(quotes), indent=2))
         return 0
     if args.paper_command == "session":
@@ -504,7 +510,12 @@ def cmd_paper(args: argparse.Namespace) -> int:
     if args.paper_command == "flatten":
         from trader.session import flatten_positions
 
-        exits = flatten_positions(account, get_quotes(account.held_tickers()), mark_day_done=True)
+        books = [account, *(book for _name, book in account.lab_books())]
+        held = [t for book in books for t in book.held_tickers()]
+        quotes = get_quotes(held)
+        exits = []
+        for book in books:
+            exits += flatten_positions(book, quotes, mark_day_done=True)
         snapshot = account.snapshot(get_quotes(_paper_tickers(account)))
         print(
             json.dumps(

@@ -25,11 +25,12 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 
+from trader.profiles import CHAMPION, Profile
+
 ET = ZoneInfo("America/New_York")
 
-#: Entries open no earlier than 10:00 ET (the first half hour is noise) and
-#: no later than the 15:55 flatten.
-ENTRY_START = time(10, 0)
+#: Entries close at the 15:55 flatten; each profile sets its own start
+#: (the champion's is 10:00 ET — the first half hour is noise).
 ENTRY_END = time(15, 55)
 
 #: Minutes in the 9:30-16:00 regular session; the RVOL elapsed fraction.
@@ -248,15 +249,24 @@ class BandCache:
         day: date,
         history_fn: BarsFn = fetch_history_30m,
     ) -> dict[str, Any]:
-        """``{"bands": {"9:30": fraction, ...}, "avg_daily_volume": float|None}``."""
+        """``{"bands": {...}, "bands_7": {...}, "avg_daily_volume": float|None}``.
+
+        Two band lookbacks are kept — the champion's 14 days and the
+        loose challenger's 7 (Playbook v4) — computed from the same single
+        history fetch, so a second lookback costs no extra network.
+        """
         data = self._read()
         entry = data.get(ticker, {}).get(day.isoformat())
-        if entry is None or "bands" not in entry:
+        if entry is None or "bands" not in entry or "bands_7" not in entry:
             history = history_fn(ticker)
-            bands = compute_noise_bands(history, exclude=day)
+
+            def by_slot(bands: dict[tuple[int, int], float]) -> dict[str, float]:
+                return {f"{h}:{m:02d}": round(v, 6) for (h, m), v in sorted(bands.items())}
+
             merged = dict(entry or {})
             merged.update(
-                bands={f"{h}:{m:02d}": round(v, 6) for (h, m), v in sorted(bands.items())},
+                bands=by_slot(compute_noise_bands(history, exclude=day)),
+                bands_7=by_slot(compute_noise_bands(history, days=7, exclude=day)),
                 avg_daily_volume=avg_daily_volume(history, exclude=day),
             )
             data.setdefault(ticker, {})[day.isoformat()] = merged
@@ -317,6 +327,7 @@ def _blank(ticker: str) -> dict[str, Any]:
         "rs_rank": None,
         "rvol": None,
         "band_pct": None,
+        "band_pct_7": None,
         "earnings_today": False,
     }
 
@@ -369,6 +380,9 @@ def build_signals(
             bands: Mapping[str, Any] = entry.get("bands") or {}
             band = bands.get(f"{slot[0]}:{slot[1]:02d}")
             sig["band_pct"] = float(band) if band is not None else None
+            bands_7: Mapping[str, Any] = entry.get("bands_7") or {}
+            band_7 = bands_7.get(f"{slot[0]}:{slot[1]:02d}")
+            sig["band_pct_7"] = float(band_7) if band_7 is not None else None
             avg_volume = entry.get("avg_daily_volume")
             if avg_volume and elapsed > 0:
                 sig["rvol"] = volume_today / (float(avg_volume) * elapsed)
@@ -391,11 +405,22 @@ def build_signals(
     return signals
 
 
-def _gate_passes(sig: Mapping[str, Any]) -> bool:
-    """Every entry gate except the earnings veto, on one signal snapshot."""
+def _gate_passes(sig: Mapping[str, Any], profile: Profile = CHAMPION) -> bool:
+    """Every entry gate except the earnings veto, under one profile.
+
+    The profile picks the band (its lookback's column of the snapshot),
+    the relative-strength depth and the volume bar; the shape of the
+    test — above the band *and* above VWAP — is the same for everyone.
+    """
     price, vwap = sig.get("price"), sig.get("vwap")
-    day_open, band = sig.get("day_open"), sig.get("band_pct")
+    day_open = sig.get("day_open")
     rank, rvol = sig.get("rs_rank"), sig.get("rvol")
+    if profile.band_days == 14:
+        band = sig.get("band_pct")
+    elif profile.band_days == 7:
+        band = sig.get("band_pct_7")
+    else:  # pragma: no cover - only the two cached lookbacks exist
+        band = None
     if price is None or vwap is None or day_open is None:
         return False
     if band is None or rank is None or rvol is None:
@@ -403,7 +428,9 @@ def _gate_passes(sig: Mapping[str, Any]) -> bool:
     if not (math.isfinite(price) and math.isfinite(vwap) and float(day_open) > 0):
         return False
     above_band = price > float(day_open) * (1.0 + float(band))
-    return bool(above_band and price > vwap and rank <= 3 and rvol >= 1.0)
+    return bool(
+        above_band and price > vwap and rank <= profile.rs_top_n and rvol >= profile.rvol_min
+    )
 
 
 def _candidate(sig: Mapping[str, Any]) -> dict[str, Any]:
@@ -423,24 +450,25 @@ def _candidate(sig: Mapping[str, Any]) -> dict[str, Any]:
 def qualified_candidates(
     signals: Mapping[str, Mapping[str, Any]],
     now: datetime,
+    profile: Profile = CHAMPION,
 ) -> list[dict[str, Any]]:
     """The tickers that pass every entry gate right now, strongest first.
 
     A candidate must be trading above its noise band for this time of day
-    *and* above its session VWAP, rank in the universe's top three by
-    relative strength, and be trading at at least its usual pace (RVOL
-    ≥ 1). Entries exist only between 10:00 and the 15:55 flatten, on
-    weekdays. Anything missing a number is not qualified — and neither is
-    a ticker reporting earnings today (Playbook v3): an earnings print is
-    a coin flip, not momentum.
+    *and* above its session VWAP, rank among the profile's top names by
+    relative strength, and be trading at at least the profile's volume
+    pace. Entries exist only between the profile's entry start and the
+    15:55 flatten, on weekdays. Anything missing a number is not
+    qualified — and neither is a ticker reporting earnings today
+    (Playbook v3): an earnings print is a coin flip, not momentum.
     """
     now = now.astimezone(ET)
-    if now.weekday() >= 5 or not (ENTRY_START <= now.time() < ENTRY_END):
+    if now.weekday() >= 5 or not (profile.entry_start <= now.time() < ENTRY_END):
         return []
     out = [
         _candidate(sig)
         for sig in signals.values()
-        if _gate_passes(sig) and not sig.get("earnings_today")
+        if _gate_passes(sig, profile) and not sig.get("earnings_today")
     ]
     return sorted(out, key=lambda c: int(c["rs_rank"]))
 
@@ -448,19 +476,20 @@ def qualified_candidates(
 def vetoed_candidates(
     signals: Mapping[str, Mapping[str, Any]],
     now: datetime,
+    profile: Profile = CHAMPION,
 ) -> list[dict[str, Any]]:
     """Would-be candidates blocked only by the earnings veto, strongest first.
 
-    These pass every gate in :func:`qualified_candidates` except that the
-    ticker reports earnings today, so the session record can name exactly
-    what the veto cost the day.
+    These pass every gate in :func:`qualified_candidates` (under the same
+    profile) except that the ticker reports earnings today, so the
+    session record can name exactly what the veto cost the day.
     """
     now = now.astimezone(ET)
-    if now.weekday() >= 5 or not (ENTRY_START <= now.time() < ENTRY_END):
+    if now.weekday() >= 5 or not (profile.entry_start <= now.time() < ENTRY_END):
         return []
     out = [
         _candidate(sig)
         for sig in signals.values()
-        if _gate_passes(sig) and sig.get("earnings_today")
+        if _gate_passes(sig, profile) and sig.get("earnings_today")
     ]
     return sorted(out, key=lambda c: int(c["rs_rank"]))
