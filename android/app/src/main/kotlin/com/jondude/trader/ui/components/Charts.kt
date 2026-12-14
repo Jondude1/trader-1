@@ -49,23 +49,23 @@ private val PlotPadBottom = 18.dp
 /** Map a fraction along the x axis to a curve index. */
 private fun indexFor(x: Float, width: Float, size: Int): Int = Series.indexAt(x / max(width, 1f), size)
 
-private fun Modifier.scrub(size: Int, onSelect: (Int?) -> Unit): Modifier =
+private fun Modifier.scrub(points: Int, onSelect: (Int?) -> Unit): Modifier =
     this
-        .pointerInput(size) {
+        .pointerInput(points) {
             detectTapGestures(
                 onPress = { o ->
-                    onSelect(indexFor(o.x, this.size.width.toFloat(), size))
+                    onSelect(indexFor(o.x, size.width.toFloat(), points))
                     tryAwaitRelease()
                     onSelect(null)
                 },
             )
         }
-        .pointerInput(size) {
+        .pointerInput(points) {
             detectHorizontalDragGestures(
-                onDragStart = { o -> onSelect(indexFor(o.x, this.size.width.toFloat(), size)) },
+                onDragStart = { o -> onSelect(indexFor(o.x, size.width.toFloat(), points)) },
                 onDragEnd = { onSelect(null) },
                 onDragCancel = { onSelect(null) },
-                onHorizontalDrag = { change, _ -> onSelect(indexFor(change.position.x, this.size.width.toFloat(), size)) },
+                onHorizontalDrag = { change, _ -> onSelect(indexFor(change.position.x, size.width.toFloat(), points)) },
             )
         }
 

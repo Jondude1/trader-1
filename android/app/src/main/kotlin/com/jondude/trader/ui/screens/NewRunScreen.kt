@@ -261,7 +261,11 @@ private fun NumberField(
         value = value,
         onValueChange = onChange,
         label = { Text(label) },
-        prefix = prefix?.let { p -> { Text(p) } },
+        prefix = if (prefix != null) {
+            { Text(prefix) }
+        } else {
+            null
+        },
         singleLine = true,
         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
         modifier = modifier.padding(bottom = 8.dp),
