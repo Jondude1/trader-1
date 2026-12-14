@@ -46,8 +46,10 @@ import com.jondude.trader.core.UpdateInfo
 import com.jondude.trader.ui.MainViewModel
 import com.jondude.trader.ui.components.EquityIcon
 import com.jondude.trader.ui.components.Muted
+import com.jondude.trader.ui.components.PaperIcon
 import com.jondude.trader.ui.screens.LogContent
 import com.jondude.trader.ui.screens.NewRunContent
+import com.jondude.trader.ui.screens.PaperContent
 import com.jondude.trader.ui.screens.ResultsContent
 import com.jondude.trader.ui.screens.RunDetailContent
 import com.jondude.trader.ui.screens.SettingsContent
@@ -66,6 +68,7 @@ class MainActivity : ComponentActivity() {
 }
 
 private enum class Tab(val route: String, val label: String, val title: String) {
+    Paper("paper", "Paper", "Paper account"),
     Results("results", "Results", "Trader-1"),
     NewRun("new", "New run", "New run"),
     Log("log", "Log", "Research log"),
@@ -144,7 +147,17 @@ private fun TraderNav(vm: MainViewModel) {
             }
         },
     ) { padding ->
-        NavHost(nav, startDestination = Tab.Results.route, modifier = Modifier.padding(padding)) {
+        NavHost(nav, startDestination = Tab.Paper.route, modifier = Modifier.padding(padding)) {
+            composable(Tab.Paper.route) {
+                val paper by vm.paper.collectAsStateWithLifecycle()
+                LaunchedEffect(Unit) { vm.loadPaper() }
+                PaperContent(
+                    state = paper,
+                    onRefresh = vm::refreshPaper,
+                    onDeposit = vm::deposit,
+                    onActNow = vm::actNow,
+                )
+            }
             composable(Tab.Results.route) {
                 val results by vm.results.collectAsStateWithLifecycle()
                 val mine by vm.myRuns.collectAsStateWithLifecycle()
@@ -218,6 +231,7 @@ private fun TraderNav(vm: MainViewModel) {
 }
 
 private fun Tab.icon(): ImageVector = when (this) {
+    Tab.Paper -> PaperIcon
     Tab.Results -> EquityIcon
     Tab.NewRun -> Icons.Filled.PlayArrow
     Tab.Log -> Icons.AutoMirrored.Filled.List

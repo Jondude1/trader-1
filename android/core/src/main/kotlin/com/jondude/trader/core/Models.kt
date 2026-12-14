@@ -210,5 +210,84 @@ data class RunRequest(
     val title: String = "",
 )
 
+/**
+ * The paper-trading account (`GET /api/v1/paper`): fake money only. Hermes
+ * trades it on its own schedule; the app adds money in fixed $50/$100 taps
+ * and can ask for a session right now. Percentages are fractions, like
+ * everywhere else in this file.
+ */
+@Serializable
+data class PaperSnapshot(
+    val cash: Double = 0.0,
+    @SerialName("deposits_total") val depositsTotal: Double = 0.0,
+    val positions: List<PaperPosition> = emptyList(),
+    @SerialName("positions_value") val positionsValue: Double = 0.0,
+    @SerialName("total_value") val totalValue: Double = 0.0,
+    @SerialName("total_pnl") val totalPnl: Double = 0.0,
+    @SerialName("updated_at") val updatedAt: String = "",
+    @SerialName("next_session_at") val nextSessionAt: String? = null,
+    @SerialName("last_session") val lastSession: PaperLastSession? = null,
+    val watchlist: List<String> = emptyList(),
+)
+
+/** The most recent Hermes session, as the snapshot summarizes it. */
+@Serializable
+data class PaperLastSession(
+    val at: String = "",
+    val note: String = "",
+    @SerialName("trades_made") val tradesMade: Int = 0,
+)
+
+@Serializable
+data class PaperPosition(
+    val ticker: String,
+    val shares: Double = 0.0,
+    @SerialName("avg_cost") val avgCost: Double = 0.0,
+    val price: Double = 0.0,
+    val value: Double = 0.0,
+    val pnl: Double = 0.0,
+    @SerialName("pnl_pct") val pnlPct: Double = 0.0,
+)
+
+/** One filled paper trade (`GET /api/v1/paper/trades`, newest first). */
+@Serializable
+data class PaperTrade(
+    val id: String = "",
+    val at: String = "",
+    val action: String = "",
+    val ticker: String = "",
+    val shares: Double = 0.0,
+    val price: Double = 0.0,
+    val amount: Double = 0.0,
+    val reason: String = "",
+)
+
+@Serializable
+data class PaperTrades(val trades: List<PaperTrade> = emptyList())
+
+/** `POST /api/v1/paper/deposit`. Only 50 and 100 are valid; the server checks again. */
+@Serializable
+data class PaperDepositRequest(val amount: Int)
+
+/** `POST /api/v1/paper/act`: the session Hermes just ran, and the account after it. */
+@Serializable
+data class PaperActResponse(
+    val session: PaperSession,
+    val snapshot: PaperSnapshot,
+)
+
+/**
+ * One Hermes trading session. [decisions] is whatever Hermes reported
+ * considering, kept as raw JSON — the screen shows the note and the trades
+ * that actually happened, not the deliberation.
+ */
+@Serializable
+data class PaperSession(
+    val at: String = "",
+    val note: String = "",
+    val decisions: List<JsonElement> = emptyList(),
+    val executed: List<PaperTrade> = emptyList(),
+)
+
 @Serializable
 internal data class ApiError(val error: String)

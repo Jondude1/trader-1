@@ -6,6 +6,9 @@ import androidx.lifecycle.viewModelScope
 import com.jondude.trader.TraderApp
 import com.jondude.trader.core.Health
 import com.jondude.trader.core.LogSummary
+import com.jondude.trader.core.PaperActResponse
+import com.jondude.trader.core.PaperSnapshot
+import com.jondude.trader.core.PaperTrade
 import com.jondude.trader.core.Run
 import com.jondude.trader.core.RunForm
 import com.jondude.trader.core.StrategyInfo
@@ -34,6 +37,19 @@ data class NewRunState(
 /** The research log as Nexus sees it right now (fresher than the published copy). */
 data class LiveLogState(val log: LogSummary? = null, val loading: Boolean = false, val error: String? = null)
 
+/** The paper account: Hermes's fake-money portfolio, its trades, and work in flight. */
+data class PaperState(
+    val snapshot: PaperSnapshot? = null,
+    val trades: List<PaperTrade> = emptyList(),
+    val loading: Boolean = false,
+    val loaded: Boolean = false,
+    val depositInFlight: Boolean = false,
+    val acting: Boolean = false,
+    val error: String? = null,
+    /** The session [MainViewModel.actNow] just ran, so the screen can show what Hermes did. */
+    val lastAct: PaperActResponse? = null,
+)
+
 sealed interface ConnectionTest {
     data object Idle : ConnectionTest
     data object Testing : ConnectionTest
@@ -54,6 +70,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     private val _liveLog = MutableStateFlow(LiveLogState())
     val liveLog: StateFlow<LiveLogState> = _liveLog.asStateFlow()
+
+    private val _paper = MutableStateFlow(PaperState())
+    val paper: StateFlow<PaperState> = _paper.asStateFlow()
 
     private val _connection = MutableStateFlow<ConnectionTest>(ConnectionTest.Idle)
     val connection: StateFlow<ConnectionTest> = _connection.asStateFlow()
@@ -113,6 +132,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         _connection.value = ConnectionTest.Idle
         _newRun.update { it.copy(strategies = emptyList(), health = null, connectError = null) }
         _liveLog.value = LiveLogState()
+        _paper.value = PaperState()
     }
 
     fun testConnection() {
@@ -208,6 +228,72 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 LiveLogState(log = withContext(Dispatchers.IO) { c.nexus().log() })
             } catch (e: TraderException) {
                 LiveLogState(error = e.message)
+            }
+        }
+    }
+
+    /** Fetch the paper account and its trade log. Called each time the Paper tab opens. */
+    fun loadPaper() {
+        if (_paper.value.loading) return
+        _paper.update { it.copy(loading = true, error = null) }
+        viewModelScope.launch {
+            try {
+                val (snapshot, trades) = withContext(Dispatchers.IO) {
+                    val client = c.nexus()
+                    client.paper() to client.paperTrades()
+                }
+                _paper.update {
+                    it.copy(snapshot = snapshot, trades = trades, loading = false, loaded = true)
+                }
+            } catch (e: TraderException) {
+                _paper.update { it.copy(loading = false, error = e.message) }
+            }
+        }
+    }
+
+    /** Pull-to-refresh on the Paper tab: the same fetch, asked for again. */
+    fun refreshPaper() = loadPaper()
+
+    /** One of the two deposit taps: $50 or $100 of fake money, nothing else can add funds. */
+    fun deposit(amount: Int) {
+        val s = _paper.value
+        if (s.depositInFlight || s.acting) return
+        _paper.update { it.copy(depositInFlight = true, error = null) }
+        viewModelScope.launch {
+            try {
+                val snapshot = withContext(Dispatchers.IO) { c.nexus().paperDeposit(amount) }
+                _paper.update {
+                    it.copy(snapshot = snapshot, depositInFlight = false, loaded = true)
+                }
+            } catch (e: TraderException) {
+                _paper.update { it.copy(depositInFlight = false, error = e.message) }
+            }
+        }
+    }
+
+    /** Ask Hermes for a session right now instead of waiting for its schedule. */
+    fun actNow() {
+        val s = _paper.value
+        if (s.acting || s.depositInFlight) return
+        _paper.update { it.copy(acting = true, error = null) }
+        viewModelScope.launch {
+            try {
+                val response = withContext(Dispatchers.IO) { c.nexus().paperAct() }
+                // The trade log is the record; refetch it so the new trades land in place.
+                val trades = runCatching {
+                    withContext(Dispatchers.IO) { c.nexus().paperTrades() }
+                }.getOrDefault(_paper.value.trades)
+                _paper.update {
+                    it.copy(
+                        snapshot = response.snapshot,
+                        trades = trades,
+                        acting = false,
+                        loaded = true,
+                        lastAct = response,
+                    )
+                }
+            } catch (e: TraderException) {
+                _paper.update { it.copy(acting = false, error = e.message) }
             }
         }
     }

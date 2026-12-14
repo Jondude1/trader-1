@@ -70,6 +70,9 @@ example of the output, not evidence of an edge.
 | `trader strategies` | List the built-in strategies. |
 | `trader export --out results/latest.json` | Run the published examples in `research/dashboard.json` and write the results file the phone app reads. Not logged. |
 | `trader serve [--host 127.0.0.1] [--port 8770]` | Serve backtests to the phone app (JSON API). App runs are logged like any other. |
+| `trader paper status` | Print the paper account (fake money, Hermes trading) at live prices. |
+| `trader paper session` | Run one Hermes decision session on the paper account now. |
+| `trader paper loop` | Run paper sessions at 10:00, 13:00 and 15:30 ET, Mon–Fri, forever. |
 
 Useful options on `backtest` and `walkforward`:
 
@@ -124,11 +127,51 @@ Settings → Test connection checks it. To run the service somewhere else instea
 Advanced allows a manual address/token override (port 8770 is added if you leave it out);
 "Use automatic instead" clears it.
 
+## The paper account
+
+The app's home is a **paper account**: fake money, live market, and Hermes — the house AI
+on Athena — doing the trading, so Jon can watch what would happen if Hermes traded for
+him. There is no broker and no real order anywhere; a trade is an entry in a JSON file,
+filled at the current quote.
+
+- Jon adds fake money from the app, **$50 or $100 at a time** (`POST /api/v1/paper/deposit`).
+  Those are the only two amounts.
+- Hermes runs a **decision session at 10:00, 13:00 and 15:30 Eastern, Monday to Friday**,
+  and whenever Jon taps "act now" in the app (`POST /api/v1/paper/act`). It sees the cash,
+  the positions and live watchlist quotes, and answers with buys, sells or holds, each with
+  a one-sentence reason. Every decision is checked against the account before it fills:
+  watchlist tickers only, never more cash than the account holds, never more shares than
+  it owns, at most five trades a session. If Hermes is unreachable, the session quietly
+  makes no trades and its note says why.
+- The account lives in `paper/state.json` (git-ignored), shared between the API service
+  and the loop under a file lock. `trader paper status` prints it at live prices;
+  `trader paper session` runs one session at the terminal.
+- Hermes's address, model and key are read at call time from
+  `~/Projects/Anzu-1/obelisk/hermes_config.json` on Nexus (override the path with
+  `TRADER_HERMES_CONFIG`); the key never enters this repo.
+
+The loop is its own systemd user service on Nexus, next to `trader.service`:
+
+```ini
+# ~/.config/systemd/user/trader-paper.service
+[Unit]
+Description=trader-1 paper account: Hermes decision sessions
+After=network-online.target
+[Service]
+WorkingDirectory=%h/trader-1
+ExecStart=%h/trader-1/.venv/bin/trader paper loop
+Restart=always
+[Install]
+WantedBy=default.target
+```
+
+`systemctl --user enable --now trader-paper`.
+
 The app's own checks: `cd android && ./gradlew :core:test :app:recordRoborazziDebug
 :app:lintDebug`. `tests/test_app_contract.py` keeps the results file and the app's sample
 copy in `android/fixtures/` the same shape; `python -m tests.test_app_contract` refreshes it.
-A broker's practice (paper) account is the planned next connection, behind the
-`PracticeAccount` interface in `android/core`, and only after a strategy passes stage 1.
+The paper account below is the practice account the app's `PracticeAccount` interface in
+`android/core` was drawn for.
 
 ## Data
 

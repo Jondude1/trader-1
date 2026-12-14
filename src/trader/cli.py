@@ -167,6 +167,17 @@ def build_parser() -> argparse.ArgumentParser:
         default=os.environ.get("TRADER_API_TOKEN"),
         help="shared secret the app must send (default: $TRADER_API_TOKEN, none if unset)",
     )
+
+    p = sub.add_parser("paper", help="the paper account Hermes manages with fake money")
+    p.add_argument(
+        "--state",
+        default=os.environ.get("TRADER_PAPER_STATE", "paper/state.json"),
+        help="paper account state file (default: $TRADER_PAPER_STATE or paper/state.json)",
+    )
+    paper_sub = p.add_subparsers(dest="paper_command", required=True)
+    paper_sub.add_parser("status", help="print the account snapshot at live prices")
+    paper_sub.add_parser("session", help="run one Hermes decision session now")
+    paper_sub.add_parser("loop", help="run sessions at 10:00, 13:00 and 15:30 ET, Mon-Fri, forever")
     return parser
 
 
@@ -453,6 +464,40 @@ def cmd_strategies(_: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_paper(args: argparse.Namespace) -> int:
+    from trader.paper import PaperAccount, get_quotes, now_et
+
+    account = PaperAccount(args.state)
+    if args.paper_command == "status":
+        from trader.session import next_session_after
+
+        nxt = next_session_after(now_et()).isoformat(timespec="seconds")
+        snapshot = account.snapshot(get_quotes(_paper_tickers(account)), next_session_at=nxt)
+        print(json.dumps(snapshot, indent=2))
+        return 0
+    if args.paper_command == "session":
+        from trader.hermes import HermesClient
+        from trader.session import run_session
+
+        session = run_session(account, HermesClient())
+        snapshot = account.snapshot(get_quotes(_paper_tickers(account)))
+        print(json.dumps({"session": session, "snapshot": snapshot}, indent=2))
+        return 0
+    if args.paper_command == "loop":  # pragma: no cover - blocks until stopped
+        from trader.hermes import HermesClient
+        from trader.session import run_loop
+
+        run_loop(account, HermesClient())
+        return 0
+    raise CliError(f"unknown paper command {args.paper_command!r}")  # pragma: no cover
+
+
+def _paper_tickers(account: Any) -> list[str]:
+    from trader.paper import WATCHLIST
+
+    return list(dict.fromkeys([*WATCHLIST, *account.held_tickers()]))
+
+
 COMMANDS = {
     "fetch": cmd_fetch,
     "backtest": cmd_backtest,
@@ -462,6 +507,7 @@ COMMANDS = {
     "strategies": cmd_strategies,
     "export": cmd_export,
     "serve": cmd_serve,
+    "paper": cmd_paper,
 }
 
 

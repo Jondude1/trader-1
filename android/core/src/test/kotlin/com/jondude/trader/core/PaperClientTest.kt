@@ -1,0 +1,147 @@
+package com.jondude.trader.core
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/** The paper account endpoints, against a fake that routes by path and records posts. */
+class PaperClientTest {
+    private class RoutingHttp(private val routes: Map<String, HttpResponse>) : HttpTransport {
+        var lastPostUrl: String? = null
+        var lastPostBody: String? = null
+        var lastPostTimeoutMs: Int? = null
+
+        override fun get(url: String, headers: Map<String, String>, readTimeoutMs: Int): HttpResponse =
+            routes.entries.firstOrNull { url.contains(it.key) }?.value ?: HttpResponse(404, """{"error":"no route"}""")
+
+        override fun post(url: String, json: String, headers: Map<String, String>, readTimeoutMs: Int): HttpResponse {
+            lastPostUrl = url
+            lastPostBody = json
+            lastPostTimeoutMs = readTimeoutMs
+            return get(url, headers, readTimeoutMs)
+        }
+    }
+
+    private val snapshotJson = """
+        {
+          "cash": 32.50,
+          "deposits_total": 150,
+          "positions": [
+            {"ticker": "SPY", "shares": 0.6446, "avg_cost": 182.34, "price": 190.10,
+             "value": 122.54, "pnl": 5.04, "pnl_pct": 0.0429}
+          ],
+          "positions_value": 122.54,
+          "total_value": 155.04,
+          "total_pnl": 5.04,
+          "updated_at": "2026-12-14T13:45:00Z",
+          "next_session_at": "2026-12-14T15:30:00Z",
+          "last_session": {"at": "2026-12-14T13:30:00Z", "note": "Bought a first slice of SPY.", "trades_made": 1},
+          "watchlist": ["SPY", "QQQ", "TLT"]
+        }
+    """.trimIndent()
+
+    private val emptySnapshotJson = """
+        {
+          "cash": 0, "deposits_total": 0, "positions": [], "positions_value": 0,
+          "total_value": 0, "total_pnl": 0, "updated_at": "2026-12-14T13:45:00Z",
+          "next_session_at": null, "last_session": null, "watchlist": []
+        }
+    """.trimIndent()
+
+    private val tradesJson = """
+        {"trades": [
+          {"id": "t1", "at": "2026-12-14T13:30:05Z", "action": "BUY", "ticker": "SPY",
+           "shares": 0.6446, "price": 182.34, "amount": 117.50, "reason": "Trend is up and cash was idle."}
+        ]}
+    """.trimIndent()
+
+    private fun client(http: HttpTransport) = NexusClient("x", null, http)
+
+    @Test fun `snapshot with a position and a last session`() {
+        val http = RoutingHttp(mapOf("/api/v1/paper" to HttpResponse(200, snapshotJson)))
+        val s = client(http).paper()
+        assertEquals(32.50, s.cash, 1e-9)
+        assertEquals(150.0, s.depositsTotal, 1e-9)
+        assertEquals(155.04, s.totalValue, 1e-9)
+        val p = s.positions.single()
+        assertEquals("SPY", p.ticker)
+        assertEquals(0.6446, p.shares, 1e-9)
+        assertEquals(182.34, p.avgCost, 1e-9)
+        assertEquals(0.0429, p.pnlPct, 1e-9)
+        assertEquals("2026-12-14T15:30:00Z", s.nextSessionAt)
+        assertEquals("Bought a first slice of SPY.", s.lastSession?.note)
+        assertEquals(1, s.lastSession?.tradesMade)
+        assertEquals(listOf("SPY", "QQQ", "TLT"), s.watchlist)
+    }
+
+    @Test fun `snapshot before any money or trades`() {
+        val http = RoutingHttp(mapOf("/api/v1/paper" to HttpResponse(200, emptySnapshotJson)))
+        val s = client(http).paper()
+        assertEquals(0.0, s.totalValue, 1e-9)
+        assertTrue(s.positions.isEmpty())
+        assertNull(s.nextSessionAt)
+        assertNull(s.lastSession)
+    }
+
+    @Test fun `trade log parses newest first`() {
+        val http = RoutingHttp(mapOf("/api/v1/paper/trades" to HttpResponse(200, tradesJson)))
+        val trades = client(http).paperTrades()
+        val t = trades.single()
+        assertEquals("BUY", t.action)
+        assertEquals("SPY", t.ticker)
+        assertEquals(117.50, t.amount, 1e-9)
+        assertEquals("Trend is up and cash was idle.", t.reason)
+    }
+
+    @Test fun `deposit posts the amount and returns the new snapshot`() {
+        val http = RoutingHttp(mapOf("/api/v1/paper/deposit" to HttpResponse(200, snapshotJson)))
+        val s = client(http).paperDeposit(50)
+        assertEquals(155.04, s.totalValue, 1e-9)
+        assertTrue(http.lastPostUrl!!.endsWith("/api/v1/paper/deposit"))
+        assertTrue(http.lastPostBody!!.contains("\"amount\":50"))
+    }
+
+    @Test fun `a refused deposit explains itself in plain words`() {
+        val http = RoutingHttp(
+            mapOf("/api/v1/paper/deposit" to HttpResponse(400, """{"error":"amount must be 50 or 100"}""")),
+        )
+        val e = assertThrows(TraderException::class.java) { client(http).paperDeposit(75) }
+        assertEquals("Amount must be 50 or 100", e.message)
+    }
+
+    @Test fun `act returns the session and snapshot, and waits for Hermes`() {
+        val actJson = """
+            {
+              "session": {
+                "at": "2026-12-14T13:50:00Z",
+                "note": "Opened a small SPY position.",
+                "decisions": [{"ticker": "SPY", "action": "buy"}, "TLT: hold"],
+                "executed": [
+                  {"id": "t2", "at": "2026-12-14T13:50:01Z", "action": "BUY", "ticker": "SPY",
+                   "shares": 0.25, "price": 190.10, "amount": 47.53, "reason": "Trend is up."}
+                ]
+              },
+              "snapshot": $snapshotJson
+            }
+        """.trimIndent()
+        val http = RoutingHttp(mapOf("/api/v1/paper/act" to HttpResponse(200, actJson)))
+        val r = client(http).paperAct()
+        assertEquals("Opened a small SPY position.", r.session.note)
+        assertEquals(2, r.session.decisions.size)
+        assertEquals("t2", r.session.executed.single().id)
+        assertEquals(155.04, r.snapshot.totalValue, 1e-9)
+        assertEquals(300_000, http.lastPostTimeoutMs)
+    }
+
+    @Test fun `paper money and share formatting`() {
+        assertEquals("$155.04", Format.moneyExact(155.04))
+        assertEquals("$1,234.50", Format.moneyExact(1234.5))
+        assertEquals("+$5.04", Format.signedMoney(5.04))
+        assertEquals("-$4.05", Format.signedMoney(-4.05))
+        assertEquals("3", Format.shares(3.0))
+        assertEquals("2.5", Format.shares(2.50))
+        assertEquals("0.6446", Format.shares(0.6446))
+    }
+}

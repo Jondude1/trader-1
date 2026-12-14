@@ -28,6 +28,26 @@ object Format {
     fun money(v: Double?): String =
         if (v == null || v.isNaN()) DASH else "$" + String.format(Locale.US, "%,d", v.roundToLong())
 
+    /** "$1,234.56": for the paper account, where the cents are the story. */
+    fun moneyExact(v: Double?): String =
+        if (v == null || v.isNaN()) DASH else "$" + String.format(Locale.US, "%,.2f", v)
+
+    /** "+$12.30" / "-$4.05": a gain or loss with its sign showing. */
+    fun signedMoney(v: Double?): String =
+        if (v == null || v.isNaN()) {
+            DASH
+        } else {
+            (if (v < 0) "-$" else "+$") + String.format(Locale.US, "%,.2f", abs(v))
+        }
+
+    /** "3", "2.5", "0.125": share counts with no trailing zeros. */
+    fun shares(v: Double?): String =
+        if (v == null || v.isNaN()) {
+            DASH
+        } else {
+            java.math.BigDecimal.valueOf(v).stripTrailingZeros().toPlainString()
+        }
+
     /** $1.2M, $85.3k, $940: for chart axes where space is tight. */
     fun compactMoney(v: Double): String {
         val a = abs(v)

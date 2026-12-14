@@ -11,6 +11,10 @@ Endpoints (all JSON):
 * ``GET  /api/v1/log``         research log counts and newest entries
 * ``POST /api/v1/runs``        run a backtest or walk-forward (see
   :class:`trader.service.RunRequest` for the fields)
+* ``GET  /api/v1/paper``       the paper account Hermes manages, at live prices
+* ``GET  /api/v1/paper/trades``  the paper account's trade log, newest first
+* ``POST /api/v1/paper/deposit`` add fake money ($50 or $100) to the paper account
+* ``POST /api/v1/paper/act``   run one Hermes decision session right now
 
 It listens on 127.0.0.1 unless told otherwise. To reach it from a phone, bind
 it to the machine's Tailscale address (``--host 100.x.y.z``) rather than to
@@ -28,10 +32,13 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
 from trader import __version__
 from trader.data import DEFAULT_CACHE, DataError, PriceData, load_prices, load_ticker
 from trader.engine import BacktestError
+from trader.hermes import HermesClient
+from trader.paper import WATCHLIST, PaperAccount, get_quote_details, now_et, prices_from_details
 from trader.research_log import ResearchLog
 from trader.service import (
     APP_SPLITS,
@@ -44,6 +51,7 @@ from trader.service import (
     run_request,
     strategy_catalog,
 )
+from trader.session import next_session_after, run_session
 from trader.validation import Splits
 
 MAX_BODY = 64 * 1024
@@ -89,6 +97,11 @@ class TraderAPI:
         log: ResearchLog,
         source: str,
         token: str | None = None,
+        paper: PaperAccount | None = None,
+        hermes: HermesClient | None = None,
+        quote_details: Callable[[list[str]], dict[str, dict[str, float | None]]] = (
+            get_quote_details
+        ),
     ) -> None:
         self.load = load
         self.splits = splits
@@ -96,6 +109,21 @@ class TraderAPI:
         self.source = source
         self.token = token or None
         self.lock = RunLock()
+        self._paper = paper
+        self._hermes = hermes
+        self.quote_details = quote_details
+
+    @property
+    def paper(self) -> PaperAccount:
+        if self._paper is None:
+            self._paper = PaperAccount()
+        return self._paper
+
+    @property
+    def hermes(self) -> HermesClient:
+        if self._hermes is None:
+            self._hermes = HermesClient()
+        return self._hermes
 
     def authorized(self, header: str | None) -> bool:
         if self.token is None:
@@ -106,14 +134,20 @@ class TraderAPI:
     def handle(
         self, method: str, path: str, body: bytes, auth: str | None
     ) -> tuple[int, dict[str, Any]]:
-        path = path.split("?", 1)[0].rstrip("/")
+        parts = urlsplit(path)
+        path = parts.path.rstrip("/")
+        query = parse_qs(parts.query)
         if not self.authorized(auth):
             return HTTPStatus.UNAUTHORIZED, {"error": "missing or wrong access token"}
-        routes = {
-            ("GET", "/api/v1/health"): self.health,
-            ("GET", "/api/v1/strategies"): lambda _: {"strategies": strategy_catalog()},
-            ("GET", "/api/v1/log"): lambda _: log_summary(self.log),
-            ("POST", "/api/v1/runs"): self.run,
+        routes: dict[tuple[str, str], Callable[[bytes, dict[str, list[str]]], dict[str, Any]]] = {
+            ("GET", "/api/v1/health"): lambda _b, _q: self.health(_b),
+            ("GET", "/api/v1/strategies"): lambda _b, _q: {"strategies": strategy_catalog()},
+            ("GET", "/api/v1/log"): lambda _b, _q: log_summary(self.log),
+            ("POST", "/api/v1/runs"): lambda b, _q: self.run(b),
+            ("GET", "/api/v1/paper"): lambda _b, _q: self.paper_snapshot(),
+            ("GET", "/api/v1/paper/trades"): lambda _b, q: self.paper_trades(q),
+            ("POST", "/api/v1/paper/deposit"): lambda b, _q: self.paper_deposit(b),
+            ("POST", "/api/v1/paper/act"): lambda _b, _q: self.paper_act(),
         }
         route = routes.get((method, path))
         if route is None:
@@ -122,7 +156,7 @@ class TraderAPI:
                 return HTTPStatus.METHOD_NOT_ALLOWED, {"error": f"{method} not allowed here"}
             return HTTPStatus.NOT_FOUND, {"error": f"no such endpoint {path}"}
         try:
-            return HTTPStatus.OK, route(body)
+            return HTTPStatus.OK, route(body, query)
         except (RequestError, DataError, BacktestError, ValueError) as exc:
             return HTTPStatus.BAD_REQUEST, {"error": str(exc)}
 
@@ -148,6 +182,41 @@ class TraderAPI:
         req = RunRequest.from_dict(data)
         with self.lock:
             return run_request(req, self.load, self.splits, self.log, self.source)
+
+    # -- the paper account --------------------------------------------------
+
+    def _paper_quotes(self) -> dict[str, float]:
+        tickers = list(dict.fromkeys([*WATCHLIST, *self.paper.held_tickers()]))
+        return prices_from_details(self.quote_details(tickers))
+
+    def paper_snapshot(self) -> dict[str, Any]:
+        nxt = next_session_after(now_et()).isoformat(timespec="seconds")
+        return self.paper.snapshot(self._paper_quotes(), next_session_at=nxt)
+
+    def paper_trades(self, query: dict[str, list[str]]) -> dict[str, Any]:
+        raw = query.get("limit", ["50"])[0]
+        try:
+            limit = int(raw)
+        except ValueError:
+            raise RequestError("limit must be a whole number") from None
+        if not 1 <= limit <= 500:
+            raise RequestError("limit must be between 1 and 500")
+        return {"trades": self.paper.trades(limit)}
+
+    def paper_deposit(self, body: bytes) -> dict[str, Any]:
+        try:
+            data = json.loads(body or b"{}")
+        except json.JSONDecodeError:
+            raise RequestError("the request body is not valid JSON") from None
+        if not isinstance(data, dict):
+            raise RequestError("the request body must be a JSON object")
+        self.paper.deposit(data.get("amount"))
+        return self.paper_snapshot()
+
+    def paper_act(self) -> dict[str, Any]:
+        with self.lock:
+            session = run_session(self.paper, self.hermes, quotes_fn=self.quote_details)
+        return {"session": session, "snapshot": self.paper_snapshot()}
 
 
 def make_handler(api: TraderAPI) -> type[BaseHTTPRequestHandler]:

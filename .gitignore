@@ -14,5 +14,7 @@ build/
 # downloaded market data and run outputs stay local
 data/
 runs/
+# the paper account's state is Jon's live test account, never code
+paper/
 # the results file `trader export` writes for the app (CI publishes it)
 /results/
