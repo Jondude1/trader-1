@@ -66,6 +66,17 @@ def default_state_path() -> Path:
     return Path(os.environ.get("TRADER_PAPER_STATE", "paper/state.json"))
 
 
+#: The per-day risk counters (Playbook v2): what the circuit breakers read.
+_RISK_SEED: dict[str, Any] = {
+    "day": None,  # the Eastern date these counters belong to
+    "day_start_value": None,  # account value at the day's first snapshot
+    "buys_today": 0,
+    "buys_blocked": False,  # latched by the -2% daily loss breaker
+    "stopped_out": [],  # tickers stopped out today: no re-buying them today
+    "flattened_day": None,  # the date the end-of-day flatten last ran
+}
+
+
 def _seed() -> dict[str, Any]:
     return {
         "cash": 0.0,
@@ -73,6 +84,9 @@ def _seed() -> dict[str, Any]:
         "positions": {},
         "trades": [],
         "last_session": None,
+        "risk": dict(_RISK_SEED),
+        "peak_value": None,  # the account's all-time high water mark
+        "halted": False,  # latched by the -20% drawdown breaker, cleared by a deposit
     }
 
 
@@ -112,6 +126,10 @@ class PaperAccount:
             return _seed()
         seed = _seed()
         seed.update(state)
+        risk = dict(_RISK_SEED)
+        if isinstance(state.get("risk"), dict):
+            risk.update(state["risk"])
+        seed["risk"] = risk
         return seed
 
     def _save(self, state: Mapping[str, Any]) -> None:
@@ -137,11 +155,41 @@ class PaperAccount:
             state = self._load()
             state["cash"] = round(state["cash"] + amount, 2)
             state["deposits_total"] = round(state["deposits_total"] + amount, 2)
+            # Fresh money is also the recovery path out of a drawdown halt:
+            # it clears the halt and re-bases the peak on the topped-up total.
+            post_total = state["cash"] + sum(
+                float(p["shares"]) * float(p.get("last_price") or p["avg_cost"])
+                for p in state["positions"].values()
+            )
+            if state["halted"]:
+                state["halted"] = False
+                state["peak_value"] = round(post_total, 2)
+            elif state["peak_value"] is None or post_total > float(state["peak_value"]):
+                state["peak_value"] = round(post_total, 2)
             self._save(state)
             return state
 
-    def buy(self, ticker: str, amount_usd: float, price: float, reason: str) -> dict[str, Any]:
-        """Buy ``amount_usd`` worth of ``ticker`` at ``price``; returns the trade."""
+    def buy(
+        self,
+        ticker: str,
+        amount_usd: float,
+        price: float,
+        reason: str,
+        *,
+        stop_price: float | None = None,
+        entry_vwap: float | None = None,
+        entry_at: str | None = None,
+    ) -> dict[str, Any]:
+        """Buy ``amount_usd`` worth of ``ticker`` at ``price``; returns the trade.
+
+        Every fill also stamps the position with its Playbook v2 entry
+        metadata — entry price and time, the VWAP that justified the entry,
+        the stop (that VWAP, or 1% below entry when no sane VWAP was
+        given) and the per-share risk between them — because the code exits
+        and the R multiples are computed from those numbers, never from a
+        model's memory. Adding to a position re-stamps it from the new
+        fill: the newest trade leg is the one the exits manage.
+        """
         ticker = ticker.strip().upper()
         if not math.isfinite(amount_usd) or amount_usd <= 0:
             raise RequestError("a buy needs an amount above zero")
@@ -150,6 +198,14 @@ class PaperAccount:
         shares = _round_shares(amount_usd / price)
         if shares <= 0:
             raise RequestError(f"${amount_usd:g} buys no shares of {ticker} at {price:g}")
+        if stop_price is None or not math.isfinite(stop_price) or stop_price >= price:
+            stop_price = round(price * 0.99, 4)
+        else:
+            stop_price = round(stop_price, 4)
+        risk_per_share = round(price - stop_price, 4)
+        if risk_per_share <= 0:  # rounding ate the gap on a very cheap stock
+            risk_per_share = round(price * 0.01, 4)
+            stop_price = round(price - risk_per_share, 4)
         with self._locked():
             state = self._load()
             if amount_usd > state["cash"] + 1e-9:
@@ -163,6 +219,11 @@ class PaperAccount:
                 "shares": total_shares,
                 "avg_cost": round(avg_cost, 4),
                 "last_price": round(price, 4),
+                "entry_at": entry_at or now_et().isoformat(timespec="seconds"),
+                "entry_price": round(price, 4),
+                "entry_vwap": round(entry_vwap, 4) if entry_vwap is not None else None,
+                "stop_price": stop_price,
+                "risk_per_share": risk_per_share,
             }
             state["cash"] = round(state["cash"] - amount_usd, 2)
             trade = self._record(state, "buy", ticker, shares, price, round(amount_usd, 2), reason)
@@ -226,18 +287,137 @@ class PaperAccount:
         state["trades"].append(trade)
         return trade
 
-    def record_session(self, note: str, trades_made: int) -> dict[str, Any]:
-        """Remember the newest Hermes session for the app's account screen."""
-        session = {
+    def record_session(
+        self,
+        note: str,
+        trades_made: int,
+        *,
+        qualified: list[str] | None = None,
+        code_exits: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Remember the newest session for the app's account screen.
+
+        The stored record also keeps which tickers the system's gates
+        qualified and which code exits fired; the app contract only ever
+        sees ``{at, note, trades_made}``, which is what this returns and
+        what :meth:`snapshot` projects.
+        """
+        session: dict[str, Any] = {
             "at": now_et().isoformat(timespec="seconds"),
             "note": note,
             "trades_made": trades_made,
         }
+        if qualified is not None:
+            session["qualified"] = list(qualified)
+        if code_exits is not None:
+            session["code_exits"] = [dict(e) for e in code_exits]
         with self._locked():
             state = self._load()
             state["last_session"] = session
             self._save(state)
-        return session
+        return {key: session[key] for key in ("at", "note", "trades_made")}
+
+    # -- the Playbook v2 risk bookkeeping -----------------------------------
+
+    def _roll_day_locked(self, state: dict[str, Any], total_value: float, now: datetime) -> bool:
+        """Roll the per-day risk counters if ``now`` starts a new Eastern day.
+
+        Also maintains the peak: the day's start value is fixed at the
+        first valuation of the day, and the peak only ever rises here
+        (a deposit re-bases it — see :meth:`deposit`). Returns True when
+        anything changed and the state should be saved.
+        """
+        risk = state["risk"]
+        today = now.astimezone(ET).date().isoformat()
+        changed = False
+        if risk["day"] != today:
+            risk.update(
+                day=today,
+                day_start_value=round(total_value, 2),
+                buys_today=0,
+                buys_blocked=False,
+                stopped_out=[],
+                flattened_day=None,
+            )
+            changed = True
+        elif risk["day_start_value"] is None:
+            risk["day_start_value"] = round(total_value, 2)
+            changed = True
+        if state["peak_value"] is None or total_value > float(state["peak_value"]):
+            state["peak_value"] = round(total_value, 2)
+            changed = True
+        return changed
+
+    def note_buy(self) -> None:
+        """Count one filled buy against the day's limit of new buys."""
+        with self._locked():
+            state = self._load()
+            state["risk"]["buys_today"] = int(state["risk"]["buys_today"]) + 1
+            self._save(state)
+
+    def note_stop_out(self, ticker: str) -> None:
+        """Ban a ticker from being re-bought today (it was stopped out)."""
+        with self._locked():
+            state = self._load()
+            stopped = state["risk"]["stopped_out"]
+            if ticker not in stopped:
+                stopped.append(ticker)
+                self._save(state)
+
+    def block_buys_today(self) -> None:
+        """Latch the -2% daily loss breaker: no new buys for the rest of the day."""
+        with self._locked():
+            state = self._load()
+            if not state["risk"]["buys_blocked"]:
+                state["risk"]["buys_blocked"] = True
+                self._save(state)
+
+    def set_halted(self) -> None:
+        """Latch the -20% drawdown halt; only a deposit clears it."""
+        with self._locked():
+            state = self._load()
+            if not state["halted"]:
+                state["halted"] = True
+                self._save(state)
+
+    def mark_flattened(self, now: datetime | None = None) -> None:
+        """Remember the end-of-day flatten ran today, so the loop runs it once."""
+        with self._locked():
+            state = self._load()
+            state["risk"]["flattened_day"] = (now or now_et()).astimezone(ET).date().isoformat()
+            self._save(state)
+
+    def backfill_metadata(self, now: datetime) -> list[str]:
+        """Give pre-v2 positions entry metadata derived from their average cost.
+
+        Positions opened before Playbook v2 (the live account's SPY and
+        TSLA) carry no entry/stop/risk numbers. Rather than guess a real
+        entry, the first v2 session adopts them at their average cost
+        with a 1% stop, stamped as entered *now* so the 90-minute time
+        stop cannot fire on their age. Returns the tickers backfilled.
+        """
+        filled: list[str] = []
+        with self._locked():
+            state = self._load()
+            for ticker, pos in sorted(state["positions"].items()):
+                if pos.get("entry_price") is not None:
+                    continue
+                avg = float(pos["avg_cost"])
+                pos.update(
+                    entry_at=now.astimezone(ET).isoformat(timespec="seconds"),
+                    entry_price=round(avg, 4),
+                    entry_vwap=None,
+                    stop_price=round(avg * 0.99, 4),
+                    risk_per_share=round(avg * 0.01, 4),
+                )
+                filled.append(ticker)
+            if filled:
+                self._save(state)
+        return filled
+
+    def positions_detail(self) -> dict[str, dict[str, Any]]:
+        """The raw positions, entry metadata and all, as stored."""
+        return {t: dict(p) for t, p in self.state()["positions"].items()}
 
     # -- reads --------------------------------------------------------------
 
@@ -289,10 +469,20 @@ class PaperAccount:
                     }
                 )
                 positions_value += value
+            cash = round(float(state["cash"]), 2)
+            total_value = round(cash + positions_value, 2)
+            # Every snapshot maintains the risk bookkeeping: the first
+            # valuation of a day fixes its start value, and the peak
+            # tracks the high water mark the drawdown breakers read.
+            if self._roll_day_locked(state, total_value, now_et()):
+                changed = True
             if changed:
                 self._save(state)
-        cash = round(float(state["cash"]), 2)
-        total_value = round(cash + positions_value, 2)
+        last = state["last_session"]
+        if last is not None:
+            # The stored record may carry Playbook v2 extras (qualified
+            # candidates, code exits); the app contract is these three.
+            last = {key: last[key] for key in ("at", "note", "trades_made")}
         return {
             "cash": cash,
             "deposits_total": round(float(state["deposits_total"]), 2),
@@ -302,7 +492,7 @@ class PaperAccount:
             "total_pnl": round(total_value - float(state["deposits_total"]), 2),
             "updated_at": now_et().isoformat(timespec="seconds"),
             "next_session_at": next_session_at,
-            "last_session": state["last_session"],
+            "last_session": last,
             "watchlist": list(WATCHLIST),
         }
 

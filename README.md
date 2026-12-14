@@ -70,9 +70,10 @@ example of the output, not evidence of an edge.
 | `trader strategies` | List the built-in strategies. |
 | `trader export --out results/latest.json` | Run the published examples in `research/dashboard.json` and write the results file the phone app reads. Not logged. |
 | `trader serve [--host 127.0.0.1] [--port 8770]` | Serve backtests to the phone app (JSON API). App runs are logged like any other. |
-| `trader paper status` | Print the paper account (fake money, Hermes trading) at live prices. |
-| `trader paper session` | Run one Hermes decision session on the paper account now. |
-| `trader paper loop` | Run paper sessions every 30 minutes while the market is open (9:30–16:00 ET), Mon–Fri, forever. |
+| `trader paper status` | Print the paper account (fake money, Playbook v2 trading) at live prices. |
+| `trader paper session` | Run one Playbook v2 session on the paper account now. |
+| `trader paper flatten` | Sell every paper position now — the 15:55 close-out, run by hand. |
+| `trader paper loop` | Run paper sessions every 30 minutes while the market is open (9:30–16:00 ET), Mon–Fri, forever; flattens at 15:55. |
 
 Useful options on `backtest` and `walkforward`:
 
@@ -127,27 +128,64 @@ Settings → Test connection checks it. To run the service somewhere else instea
 Advanced allows a manual address/token override (port 8770 is added if you leave it out);
 "Use automatic instead" clears it.
 
-## The paper account
+## The paper account — Playbook v2
 
-The app's home is a **paper account**: fake money, live market, and Hermes — the house AI
-on Athena — doing the trading, so Jon can watch what would happen if Hermes traded for
-him. There is no broker and no real order anywhere; a trade is an entry in a JSON file,
-filled at the current quote.
+The app's home is a **paper account**: fake money, live market, and a systematic
+day-trading playbook, so Jon can watch what a disciplined system would do with his
+money. There is no broker and no real order anywhere; a trade is an entry in a JSON
+file, filled at the current quote.
+
+Playbook v2 replaced free-form AI trading with code, on the evidence: in the
+exchange-verified Alpha Arena the capital-preservation mode crushed the aggressive
+ones and most LLM traders lost money; controlled benchmarks (FINSABER, rta-bench)
+find no LLM alpha and simple trend rules beating free-form LLM trading; the
+documented intraday pattern that holds up is Zarattini-style noise-area momentum;
+and blow-ups come from oversizing, missing stops, re-entering losers and
+overtrading. So the system trades, and Hermes — the house AI on Athena — only
+ranks what the system qualifies.
 
 - Jon adds fake money from the app, **$50 or $100 at a time** (`POST /api/v1/paper/deposit`).
   Those are the only two amounts.
-- Hermes is briefed as an **active day trader**: each session it scans the watchlist for
-  today's strongest move, buys what is moving, and holds, trims or exits positions as the
-  day develops — an index position gets no special treatment. It runs a **decision
-  session every 30 minutes while the market is open (9:30–16:00 Eastern, Monday to
-  Friday)**, and whenever Jon taps "act now" in the app (`POST /api/v1/paper/act`). It sees
-  the cash, the positions and live watchlist quotes — including each ticker's day move
-  and where its price sits in the day's range — and answers with buys, sells or holds,
-  each with a one-sentence reason. Every decision is checked against the account before
-  it fills:
-  watchlist tickers only, never more cash than the account holds, never more shares than
-  it owns, at most five trades a session. If Hermes is unreachable, the session quietly
-  makes no trades and its note says why.
+- Sessions run **every 30 minutes while the market is open (9:30–16:00 Eastern,
+  Monday to Friday)** from the loop, and whenever Jon taps "act now" in the app
+  (`POST /api/v1/paper/act`). Each session runs the same fixed order:
+  1. **Signals (code).** For each watchlist ticker: today's VWAP, the noise band
+     (how far price normally strays from the open by this time of day, averaged
+     over the last 14 sessions of 30-minute bars, cached once a day), relative
+     strength against SPY, and relative volume against the 20-day average,
+     scaled by how much of the session has elapsed.
+  2. **Qualification (code).** A ticker may be bought only if its price is above
+     its noise band *and* above its VWAP, it ranks top-3 in relative strength,
+     its RVOL is at least 1.0, and it is past 10:00 ET. Missing data is a veto,
+     never a crash.
+  3. **Code exits (code).** Before Hermes is asked anything, every held position
+     is checked: price at or below its stop → sold; entered above VWAP and now
+     below it → sold; price at entry + 2R → sold; held 90 minutes without
+     reaching +1R → sold. Each exit is logged with its mechanical reason.
+  4. **Hermes ranks.** Hermes sees the qualified candidates, each position's
+     entry, stop and current R multiple, and the day's risk state. It may buy
+     only from the qualified list (any other buy is rejected by the runner),
+     sell any held position, or veto everything. Its amounts are caps, never
+     sizes. If Hermes is unreachable, the session quietly makes no new trades
+     and its note says why — the code exits above still ran.
+- **Sizing (code).** Each fill risks 1% of the account's total value — 0.5% once
+  the drawdown from the account's peak reaches 10%. Shares = risk budget ÷
+  (entry − stop), where the stop is the VWAP at entry. Further caps: a position
+  is at most 25% of the account, at most 50% of the account is invested, at most
+  the cash on hand, at most 2 positions at once, at most 3 new buys a day, at
+  most 5 Hermes trades a session.
+- **Circuit breakers (code).** Day P/L at −2% → no new buys for the rest of the
+  day (exits and sells continue). At −3% → everything is flattened immediately
+  and the day is over. A ticker sold by the stop-loss or the −3% flatten cannot
+  be re-bought that day. A 20% drawdown from the account's all-time peak halts
+  trading entirely — sessions become no-ops saying so — until a fresh deposit
+  restarts it (the deposit also re-bases the peak). At **15:55 ET the loop
+  flattens everything, code-only** (`trader paper flatten` does the same by
+  hand); nothing is ever held overnight. Positions opened before v2 are adopted
+  at the first v2 session with entry metadata derived from their average cost.
+- Every session record stores which tickers qualified and which code exits
+  fired; the app's session summary still shows just the note and the trade
+  count, so breaker and halt state reaches Jon through the note's own words.
 - The account lives in `paper/state.json` (git-ignored), shared between the API service
   and the loop under a file lock. `trader paper status` prints it at live prices;
   `trader paper session` runs one session at the terminal.

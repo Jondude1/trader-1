@@ -176,7 +176,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     paper_sub = p.add_subparsers(dest="paper_command", required=True)
     paper_sub.add_parser("status", help="print the account snapshot at live prices")
-    paper_sub.add_parser("session", help="run one Hermes decision session now")
+    paper_sub.add_parser("session", help="run one Playbook v2 session now")
+    paper_sub.add_parser(
+        "flatten",
+        help="sell every paper position now (the 15:55 close-out, run by hand)",
+    )
     paper_sub.add_parser(
         "loop",
         help="run sessions every 30 min while the market is open (9:30-16:00 ET), Mon-Fri",
@@ -485,6 +489,18 @@ def cmd_paper(args: argparse.Namespace) -> int:
         session = run_session(account, HermesClient())
         snapshot = account.snapshot(get_quotes(_paper_tickers(account)))
         print(json.dumps({"session": session, "snapshot": snapshot}, indent=2))
+        return 0
+    if args.paper_command == "flatten":
+        from trader.session import flatten_positions
+
+        exits = flatten_positions(account, get_quotes(account.held_tickers()), mark_day_done=True)
+        snapshot = account.snapshot(get_quotes(_paper_tickers(account)))
+        print(
+            json.dumps(
+                {"flattened": [e["trade"] for e in exits], "snapshot": snapshot},
+                indent=2,
+            )
+        )
         return 0
     if args.paper_command == "loop":  # pragma: no cover - blocks until stopped
         from trader.hermes import HermesClient
