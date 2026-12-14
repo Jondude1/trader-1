@@ -37,7 +37,8 @@ jobs:
       - name: Core tests
         run: ./gradlew --no-daemon :core:test
       - name: App tests and screenshots
-        run: ./gradlew --no-daemon :app:recordRoborazziDebug
+        run: |
+          ./gradlew --no-daemon :app:recordRoborazziDebug || { ls -la app/build/robolectric-jars; exit 1; }
       - name: Lint
         run: ./gradlew --no-daemon :app:lintDebug
       - name: Build the signed APK
