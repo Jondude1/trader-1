@@ -7,9 +7,10 @@ and fills what survives at the current quote. If Hermes cannot be reached
 or its reply is unusable, the session simply makes no trades and says so in
 its note — a Hermes failure is never an error Jon has to look at.
 
-Sessions run at 10:00, 13:00 and 15:30 Eastern, Monday to Friday, from
-``trader paper loop``; the app can also ask for one right now. The schedule
-table lives here so the loop and the API's ``next_session_at`` agree.
+Sessions run every 30 minutes while the market is open — 9:30 to 16:00
+Eastern, Monday to Friday, from ``trader paper loop``; the app can also ask
+for one right now. The schedule table lives here so the loop and the API's
+``next_session_at`` agree.
 """
 
 from __future__ import annotations
@@ -26,8 +27,19 @@ from trader.service import RequestError
 
 ET = ZoneInfo("America/New_York")
 
-#: When Hermes looks at the market each weekday (Eastern).
-SESSION_TIMES = ((10, 0), (13, 0), (15, 30))
+
+def _session_times() -> tuple[tuple[int, int], ...]:
+    """Every 30 minutes from the 9:30 open to the 16:00 close, inclusive."""
+    slots = []
+    minutes = 9 * 60 + 30
+    while minutes <= 16 * 60:
+        slots.append((minutes // 60, minutes % 60))
+        minutes += 30
+    return tuple(slots)
+
+
+#: When Hermes looks at the market: every half hour while it is open.
+SESSION_TIMES = _session_times()
 
 #: The most trades one session may execute, however many Hermes asks for.
 MAX_SESSION_TRADES = 5
@@ -58,6 +70,18 @@ def market_open(now: datetime) -> bool:
     return 9 * 60 + 30 <= minutes < 16 * 60
 
 
+def _intraday(detail: Mapping[str, Any] | None) -> dict[str, Any]:
+    """The day-trader fields from one quote detail; None when not live."""
+    detail = detail or {}
+    return {
+        "change_pct": detail.get("change_pct"),
+        "day_open": detail.get("day_open"),
+        "day_high": detail.get("day_high"),
+        "day_low": detail.get("day_low"),
+        "range_pos": detail.get("range_pos"),
+    }
+
+
 def build_context(
     state: Mapping[str, Any],
     snapshot: Mapping[str, Any],
@@ -72,13 +96,14 @@ def build_context(
             "avg_cost": p["avg_cost"],
             "price": p["price"],
             "pnl_pct": p["pnl_pct"],
+            **_intraday(details.get(p["ticker"])),
         }
         for p in snapshot["positions"]
     ]
     watchlist = {
         t: {
             "price": details[t]["price"],
-            "change_pct": details[t].get("change_pct"),
+            **_intraday(details[t]),
         }
         for t in WATCHLIST
         if t in details
@@ -216,11 +241,11 @@ def run_loop(  # pragma: no cover - blocks forever, like serve
 ) -> None:
     """Fire sessions at the scheduled slots, weekdays only, forever.
 
-    A slot is skipped when a session already ran within the last 30 minutes
+    A slot is skipped when a session already ran within the last 10 minutes
     (say the loop restarted, or Jon tapped "act now" just before the slot).
     """
     fired: set[str] = set()
-    print("trader paper loop: sessions at 10:00, 13:00, 15:30 ET, Mon-Fri", flush=True)
+    print("trader paper loop: sessions every 30 minutes, 9:30-16:00 ET, Mon-Fri", flush=True)
     while True:
         now = now_et()
         slot = next_session_after(now - timedelta(minutes=1))
@@ -229,7 +254,7 @@ def run_loop(  # pragma: no cover - blocks forever, like serve
             if key not in fired:
                 fired.add(key)
                 last = _last_session_at(account)
-                if last is not None and now - last < timedelta(minutes=30):
+                if last is not None and now - last < timedelta(minutes=10):
                     print(f"[{key}] slot skipped: a session ran recently", flush=True)
                 else:
                     result = run_session(account, hermes, quotes_fn=quotes_fn, now=now)

@@ -177,7 +177,10 @@ def build_parser() -> argparse.ArgumentParser:
     paper_sub = p.add_subparsers(dest="paper_command", required=True)
     paper_sub.add_parser("status", help="print the account snapshot at live prices")
     paper_sub.add_parser("session", help="run one Hermes decision session now")
-    paper_sub.add_parser("loop", help="run sessions at 10:00, 13:00 and 15:30 ET, Mon-Fri, forever")
+    paper_sub.add_parser(
+        "loop",
+        help="run sessions every 30 min while the market is open (9:30-16:00 ET), Mon-Fri",
+    )
     return parser
 
 

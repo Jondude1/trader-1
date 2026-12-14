@@ -195,7 +195,7 @@ private fun HermesPanel(state: PaperState, snap: PaperSnapshot, onActNow: () -> 
     Panel {
         Text("Hermes", style = MaterialTheme.typography.titleMedium)
         VSpace(6)
-        Muted("Hermes trades on its own a few times each market day.")
+        Muted("Hermes watches the market while it's open and trades when it sees a move.")
         snap.nextSessionAt?.let {
             VSpace(4)
             Muted("Next session ${Format.localTime(it)}.")
