@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
+from datetime import datetime
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -204,6 +206,29 @@ def fake_details(tickers: list[str]) -> dict[str, dict[str, float | None]]:
     return {t: {"price": PRICES[t], "change_pct": 1.0} for t in tickers if t in PRICES}
 
 
+API_NOW = datetime(2026, 12, 14, 10, 30, tzinfo=ZoneInfo("America/New_York"))
+
+
+def fake_signals(tickers: list[str], now: datetime) -> dict[str, dict[str, Any]]:
+    """One qualified candidate: SPY, above its band and its VWAP at 10:30."""
+    if "SPY" not in tickers:
+        return {}
+    return {
+        "SPY": {
+            "ticker": "SPY",
+            "price": 500.0,
+            "day_open": 490.0,
+            "vwap": 495.0,
+            "volume_today": 1_000_000.0,
+            "ret_from_open": 0.02,
+            "rs": 0.01,
+            "rs_rank": 1,
+            "rvol": 1.5,
+            "band_pct": 0.001,
+        }
+    }
+
+
 def make_api(tmp_path: Path, chat: Callable[[list[dict[str, str]], float], str]) -> TraderAPI:
     return TraderAPI(
         load,
@@ -213,6 +238,8 @@ def make_api(tmp_path: Path, chat: Callable[[list[dict[str, str]], float], str])
         paper=PaperAccount(tmp_path / "state.json"),
         hermes=HermesClient(chat=chat),
         quote_details=fake_details,
+        signals_fn=fake_signals,
+        now_fn=lambda: API_NOW,
     )
 
 
@@ -260,8 +287,11 @@ def test_api_act_buys_and_trades_list(tmp_path: Path) -> None:
     status, out = call(api, "POST", "/api/v1/paper/act")
     assert status == 200
     (trade,) = out["session"]["executed"]
-    assert trade["ticker"] == "SPY" and trade["shares"] == 0.1 and trade["price"] == 500.0
-    assert out["snapshot"]["cash"] == 50.0
+    # Playbook v2 sizes in code: Hermes's $50 is only a cap, and the
+    # 25%-of-account position cap binds at $25 of the $100 account.
+    assert trade["ticker"] == "SPY" and trade["shares"] == 0.05 and trade["price"] == 500.0
+    assert trade["amount"] == 25.0
+    assert out["snapshot"]["cash"] == 75.0
     assert out["snapshot"]["positions"][0]["ticker"] == "SPY"
 
     status, log = call(api, "GET", "/api/v1/paper/trades")
@@ -282,3 +312,85 @@ def test_api_act_hermes_down_is_a_quiet_200(tmp_path: Path) -> None:
     assert status == 200
     assert out["session"]["executed"] == []
     assert "couldn't be reached" in out["session"]["note"]
+
+
+# -- Playbook v2 account bookkeeping --------------------------------------------
+
+
+def test_buy_stamps_entry_metadata(account: PaperAccount) -> None:
+    account.deposit(100)
+    account.buy(
+        "SPY",
+        25,
+        500,
+        "test setup",
+        stop_price=495,
+        entry_vwap=495,
+        entry_at="2026-12-14T10:30:00-05:00",
+    )
+    position = account.state()["positions"]["SPY"]
+    assert position["entry_price"] == 500.0
+    assert position["stop_price"] == 495.0
+    assert position["entry_vwap"] == 495.0
+    assert position["risk_per_share"] == 5.0
+    assert position["entry_at"] == "2026-12-14T10:30:00-05:00"
+
+
+def test_buy_without_a_stop_falls_back_to_one_percent(account: PaperAccount) -> None:
+    account.deposit(100)
+    account.buy("SPY", 25, 500, "test setup")
+    position = account.state()["positions"]["SPY"]
+    assert position["stop_price"] == 495.0
+    assert position["risk_per_share"] == 5.0
+
+
+def test_record_session_stores_extras_but_projects_three_fields(
+    account: PaperAccount,
+) -> None:
+    account.deposit(50)
+    record = account.record_session(
+        "busy",
+        2,
+        qualified=["SPY", "NVDA"],
+        code_exits=[{"ticker": "QQQ", "rule": "stop"}],
+    )
+    assert set(record) == {"at", "note", "trades_made"}
+    stored = account.state()["last_session"]
+    assert stored["qualified"] == ["SPY", "NVDA"]
+    assert stored["code_exits"] == [{"ticker": "QQQ", "rule": "stop"}]
+    assert account.snapshot({})["last_session"] == record
+
+
+def test_deposit_clears_the_halt_and_rebases_the_peak(account: PaperAccount) -> None:
+    account.deposit(100)
+    account.set_halted()
+    assert account.state()["halted"] is True
+    account.deposit(50)
+    state = account.state()
+    assert state["halted"] is False
+    assert state["peak_value"] == 150.0
+
+
+def test_backfill_metadata_on_legacy_positions(tmp_path: Path) -> None:
+    path = tmp_path / "legacy.json"
+    path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "cash": 20.0,
+                "deposits_total": 100.0,
+                "positions": {"SPY": {"shares": 0.16, "avg_cost": 500.0, "last_price": 500.0}},
+                "trades": [],
+                "last_session": None,
+            }
+        )
+    )
+    account = PaperAccount(path)
+    now = datetime(2026, 12, 14, 10, 30, tzinfo=ZoneInfo("America/New_York"))
+    assert account.backfill_metadata(now) == ["SPY"]
+    position = account.state()["positions"]["SPY"]
+    assert position["entry_price"] == 500.0
+    assert position["stop_price"] == 495.0
+    assert position["risk_per_share"] == 5.0
+    assert position["entry_at"] == now.isoformat()
+    assert account.backfill_metadata(now) == []  # already stamped

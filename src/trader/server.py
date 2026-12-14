@@ -28,6 +28,7 @@ import hmac
 import json
 import time
 from collections.abc import Callable
+from datetime import datetime
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -51,7 +52,7 @@ from trader.service import (
     run_request,
     strategy_catalog,
 )
-from trader.session import next_session_after, run_session
+from trader.session import SignalsFn, next_session_after, run_session
 from trader.validation import Splits
 
 MAX_BODY = 64 * 1024
@@ -102,6 +103,8 @@ class TraderAPI:
         quote_details: Callable[[list[str]], dict[str, dict[str, float | None]]] = (
             get_quote_details
         ),
+        signals_fn: SignalsFn | None = None,
+        now_fn: Callable[[], datetime] = now_et,
     ) -> None:
         self.load = load
         self.splits = splits
@@ -112,6 +115,8 @@ class TraderAPI:
         self._paper = paper
         self._hermes = hermes
         self.quote_details = quote_details
+        self.signals_fn = signals_fn
+        self.now_fn = now_fn
 
     @property
     def paper(self) -> PaperAccount:
@@ -215,7 +220,13 @@ class TraderAPI:
 
     def paper_act(self) -> dict[str, Any]:
         with self.lock:
-            session = run_session(self.paper, self.hermes, quotes_fn=self.quote_details)
+            session = run_session(
+                self.paper,
+                self.hermes,
+                quotes_fn=self.quote_details,
+                signals_fn=self.signals_fn,
+                now=self.now_fn(),
+            )
         return {"session": session, "snapshot": self.paper_snapshot()}
 
 

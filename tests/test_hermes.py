@@ -86,10 +86,11 @@ def test_decide_sends_context_and_parses() -> None:
     system, user = seen["messages"]
     assert system["role"] == "system" and "PAPER account" in system["content"]
     assert "ONLY a JSON object" in system["content"]
-    # The day-trader mandate: trade today's move, manage positions actively.
-    assert "day trader" in system["content"]
-    assert "strongest" in system["content"]
-    assert "not the job" in system["content"]  # no parking in an index by default
+    # The Playbook v2 mandate: Hermes ranks or vetoes what code qualified;
+    # it originates nothing and its amounts are only caps.
+    assert "ranking layer" in system["content"]
+    assert "qualified_candidates" in system["content"]
+    assert "only a cap" in system["content"]
     assert json.loads(user["content"]) == context
     assert seen["timeout"] == 120
 
