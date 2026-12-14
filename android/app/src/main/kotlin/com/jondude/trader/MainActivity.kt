@@ -207,6 +207,7 @@ private fun TraderNav(vm: MainViewModel) {
                     update = update,
                     versionName = BuildConfig.VERSION_NAME,
                     onSaveNexus = vm::saveNexus,
+                    onUseAutomatic = vm::useAutomatic,
                     onTest = vm::testConnection,
                     onCheckUpdates = vm::checkForUpdates,
                     onInstall = vm::installUpdate,

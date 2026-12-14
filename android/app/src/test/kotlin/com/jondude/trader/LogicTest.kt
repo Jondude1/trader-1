@@ -5,6 +5,7 @@ import com.jondude.trader.core.RunForm
 import com.jondude.trader.core.StrategyInfo
 import com.jondude.trader.core.parseBundle
 import com.jondude.trader.store.MyRunsStore
+import com.jondude.trader.store.NexusSettings
 import com.jondude.trader.ui.MainViewModel
 import com.jondude.trader.ui.components.headlineSummary
 import com.jondude.trader.ui.components.joinNames
@@ -12,6 +13,7 @@ import com.jondude.trader.ui.components.runDescription
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.JsonPrimitive
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -45,6 +47,20 @@ class LogicTest {
         val store = MyRunsStore(file)
         store.load()
         assertTrue(store.runs.value.isEmpty())
+    }
+
+    @Test fun nexusIsAutomaticByDefault() {
+        val plain = NexusSettings()
+        assertTrue(plain.configured) // automatic discovery counts as configured
+        assertFalse(plain.hasOverride)
+
+        val found = NexusSettings(autoBaseUrl = "http://100.65.202.81:8772")
+        assertTrue(found.configured)
+        assertFalse(found.hasOverride)
+
+        val manual = NexusSettings(address = "nexus", token = "t")
+        assertTrue(manual.configured)
+        assertTrue(manual.hasOverride)
     }
 
     @Test fun gridSuggestionsAroundTheDefault() {

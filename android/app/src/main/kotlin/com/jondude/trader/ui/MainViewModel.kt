@@ -99,6 +99,16 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun saveNexus(address: String, token: String) {
         c.settings.saveNexus(address, token)
+        resetNexusState()
+    }
+
+    /** Drop the manual override in Settings and go back to automatic discovery. */
+    fun useAutomatic() {
+        c.settings.clearOverride()
+        resetNexusState()
+    }
+
+    private fun resetNexusState() {
         _connection.value = ConnectionTest.Idle
         _newRun.update { it.copy(strategies = emptyList(), health = null, connectError = null) }
         _liveLog.value = LiveLogState()

@@ -153,12 +153,14 @@ class ScreensTest {
                 update = UpdateState.Available(info),
                 versionName = "1.0.41",
                 onSaveNexus = { _, _ -> },
+                onUseAutomatic = {},
                 onTest = {},
                 onCheckUpdates = {},
                 onInstall = {},
             )
         }
         compose.onNodeWithText("Install v1.0.42 (9.0 MB)").assertExists()
+        compose.onNodeWithText("The app finds the trader service on Nexus by itself — no address or token to type.").assertExists()
         compose.onNodeWithText("Connected to trader 0.1.0, prices from Yahoo.").assertExists()
         compose.onRoot().captureRoboImage("screenshots/08-settings.png")
     }
