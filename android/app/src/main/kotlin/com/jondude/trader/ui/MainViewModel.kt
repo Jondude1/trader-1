@@ -109,6 +109,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun resetNexusState() {
+        c.resetNexus()
         _connection.value = ConnectionTest.Idle
         _newRun.update { it.copy(strategies = emptyList(), health = null, connectError = null) }
         _liveLog.value = LiveLogState()
@@ -118,7 +119,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         _connection.value = ConnectionTest.Testing
         viewModelScope.launch {
             _connection.value = try {
-                ConnectionTest.Ok(withContext(Dispatchers.IO) { c.nexus().health() })
+                ConnectionTest.Ok(
+                    withContext(Dispatchers.IO) {
+                        c.resetNexus() // a test means it: probe every candidate afresh
+                        c.nexus().health()
+                    },
+                )
             } catch (e: TraderException) {
                 ConnectionTest.Failed(e.message ?: "Couldn't reach Nexus.")
             }
@@ -134,6 +140,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             try {
                 val (health, list) = withContext(Dispatchers.IO) {
+                    if (force) c.resetNexus() // "try again" re-resolves instead of reusing the cached client
                     val client = c.nexus()
                     client.health() to client.strategies()
                 }
