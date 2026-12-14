@@ -64,7 +64,7 @@ jobs:
           trader export --source ${{ steps.fetch.outputs.source }} --out results/latest.json \
             || echo "gate=failed" >> "$GITHUB_OUTPUT"
           python -c "import json; json.load(open('results/latest.json'))"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: backtest-results
           path: |
