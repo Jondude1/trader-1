@@ -2,6 +2,12 @@
  "schema": 1,
  "history": [
   {
+   "date": "2026-12-22",
+   "generated_at": "2026-12-22T03:28:41+00:00",
+   "gate_ok": true,
+   "path": "history/2026-12-22.json"
+  },
+  {
    "date": "2026-12-19",
    "generated_at": "2026-12-19T01:33:08+00:00",
    "gate_ok": true,
